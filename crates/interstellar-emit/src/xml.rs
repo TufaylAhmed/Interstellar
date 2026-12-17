@@ -1,3 +1,7 @@
+use crate::helpers::{
+    expand_nat_rules, normalize_optional_port, normalize_panos_port, prepare_services,
+    resolve_security_rule,
+};
 use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{AddressValue, NatType, PolicyDocument, ServiceValue};
 use std::collections::{HashMap, HashSet};
@@ -122,29 +126,57 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
     }
     out.push_str("    </address-group>\n");
 
-    // Services (split TcpUdp into _tcp + _udp + service-group; never emit invalid XML)
-    let mut tcpudp_groups: Vec<(String, String, String)> = Vec::new();
-    let mut any_svcs: HashSet<&str> = HashSet::new();
+    // Services (split TcpUdp into disambiguated _tcp + _udp + service-group; never emit invalid XML)
+    let prep = prepare_services(doc);
     out.push_str("    <service>\n");
     for s in &doc.services {
         match &s.value {
             ServiceValue::Tcp { port, source_port } => {
-                write_service_entry(&mut out, &s.name, "tcp", port, source_port.as_deref(), s.description.as_deref());
+                write_service_entry(
+                    &mut out,
+                    &s.name,
+                    "tcp",
+                    normalize_panos_port(port),
+                    normalize_optional_port(source_port.as_deref()),
+                    s.description.as_deref(),
+                );
             }
             ServiceValue::Udp { port, source_port } => {
-                write_service_entry(&mut out, &s.name, "udp", port, source_port.as_deref(), s.description.as_deref());
+                write_service_entry(
+                    &mut out,
+                    &s.name,
+                    "udp",
+                    normalize_panos_port(port),
+                    normalize_optional_port(source_port.as_deref()),
+                    s.description.as_deref(),
+                );
             }
             ServiceValue::TcpUdp {
                 port,
                 udp_port,
                 source_port,
             } => {
-                let tcp_name = format!("{}_tcp", truncate_for_suffix(&s.name, 4));
-                let udp_name = format!("{}_udp", truncate_for_suffix(&s.name, 4));
+                let (tcp_name, udp_name) = prep
+                    .tcpudp_map
+                    .get(&s.name)
+                    .expect("prepared tcpudp entry");
                 let u_port = udp_port.as_deref().unwrap_or(port.as_str());
-                write_service_entry(&mut out, &tcp_name, "tcp", port, source_port.as_deref(), s.description.as_deref());
-                write_service_entry(&mut out, &udp_name, "udp", u_port, source_port.as_deref(), s.description.as_deref());
-                tcpudp_groups.push((s.name.clone(), tcp_name, udp_name));
+                write_service_entry(
+                    &mut out,
+                    tcp_name,
+                    "tcp",
+                    normalize_panos_port(port),
+                    normalize_optional_port(source_port.as_deref()),
+                    s.description.as_deref(),
+                );
+                write_service_entry(
+                    &mut out,
+                    udp_name,
+                    "udp",
+                    normalize_panos_port(u_port),
+                    normalize_optional_port(source_port.as_deref()),
+                    s.description.as_deref(),
+                );
             }
             ServiceValue::Icmp { icmp_type, icmp_code } => {
                 out.push_str(&format!(
@@ -153,7 +185,6 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
                     icmp_type,
                     icmp_code
                 ));
-                any_svcs.insert(s.name.as_str());
             }
             ServiceValue::Protocol { protocol } => {
                 out.push_str(&format!(
@@ -161,17 +192,14 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
                     esc_comment(&s.name),
                     protocol
                 ));
-                any_svcs.insert(s.name.as_str());
             }
-            ServiceValue::Any => {
-                any_svcs.insert(s.name.as_str());
-            }
+            ServiceValue::Any => {}
         }
     }
     out.push_str("    </service>\n");
 
     out.push_str("    <service-group>\n");
-    for (grp, tcp_m, udp_m) in &tcpudp_groups {
+    for (grp, tcp_m, udp_m) in &prep.tcpudp_entries {
         out.push_str(&format!("      <entry name=\"{}\">\n", esc(grp)));
         out.push_str("        <members>\n");
         out.push_str(&format!("          <member>{}</member>\n", esc(tcp_m)));
@@ -183,7 +211,7 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
         let members: Vec<&String> = g
             .members
             .iter()
-            .filter(|m| !any_svcs.contains(m.as_str()))
+            .filter(|m| !prep.any_svcs.contains(m.as_str()))
             .collect();
         if members.is_empty() {
             continue;
@@ -266,19 +294,17 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
     out.push_str("            <security>\n");
     out.push_str("              <rules>\n");
     for r in &doc.security_rules {
+        let res = resolve_security_rule(r, &country_map, &non_ip_addrs, &prep.any_svcs);
         out.push_str(&format!("                <entry name=\"{}\">\n", esc(&r.name)));
         write_members(&mut out, "from", &r.from_zones, 18);
         write_members(&mut out, "to", &r.to_zones, 18);
-        let src = map_rule_addrs(&r.source, &country_map, &non_ip_addrs);
-        let dst = map_rule_addrs(&r.destination, &country_map, &non_ip_addrs);
-        let svc = map_rule_svcs(&r.service, &any_svcs);
-        write_members(&mut out, "source", &src, 18);
-        write_members(&mut out, "destination", &dst, 18);
+        write_members(&mut out, "source", &res.source, 18);
+        write_members(&mut out, "destination", &res.destination, 18);
         if !r.source_users.is_empty() {
             write_members(&mut out, "source-user", &r.source_users, 18);
         }
         write_members(&mut out, "application", &r.application, 18);
-        write_members(&mut out, "service", &svc, 18);
+        write_members(&mut out, "service", &res.service, 18);
         if r.source_negate {
             out.push_str("                  <negate-source>yes</negate-source>\n");
         }
@@ -295,7 +321,7 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
         if r.log_start {
             out.push_str("                  <log-start>yes</log-start>\n");
         }
-        if r.disabled {
+        if res.disabled {
             out.push_str("                  <disabled>yes</disabled>\n");
         }
         if let Some(sched) = &r.schedule {
@@ -304,7 +330,7 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
                 esc(sched)
             ));
         }
-        if let Some(d) = &r.description {
+        if let Some(d) = &res.description {
             out.push_str(&format!(
                 "                  <description>{}</description>\n",
                 esc(d)
@@ -333,18 +359,20 @@ pub fn emit_panos_xml(doc: &PolicyDocument) -> String {
     out.push_str("            </security>\n");
 
     if !doc.nat_rules.is_empty() {
+        let nat_items = expand_nat_rules(doc, &prep);
         out.push_str("            <nat>\n");
         out.push_str("              <rules>\n");
-        for n in &doc.nat_rules {
-            out.push_str(&format!("                <entry name=\"{}\">\n", esc(&n.name)));
+        for item in &nat_items {
+            let n = item.rule;
+            out.push_str(&format!("                <entry name=\"{}\">\n", esc(&item.name)));
             write_members(&mut out, "from", &n.from_zones, 18);
             write_members(&mut out, "to", &n.to_zones, 18);
             write_members(&mut out, "source", &n.source, 18);
             write_members(&mut out, "destination", &n.destination, 18);
-            if n.service.len() == 1 && n.service[0] != "any" && !any_svcs.contains(n.service[0].as_str()) {
+            if let Some(svc) = &item.service {
                 out.push_str(&format!(
                     "                  <service>{}</service>\n",
-                    esc(&n.service[0])
+                    esc(svc)
                 ));
             } else {
                 out.push_str("                  <service>any</service>\n");
@@ -536,54 +564,6 @@ fn write_service_entry(
         out.push_str(&format!("        <description>{}</description>\n", esc(d)));
     }
     out.push_str("      </entry>\n");
-}
-
-fn map_rule_addrs(
-    list: &[String],
-    country_map: &HashMap<&str, &str>,
-    non_ip_addrs: &HashSet<&str>,
-) -> Vec<String> {
-    let mut out: Vec<String> = list
-        .iter()
-        .filter(|m| !non_ip_addrs.contains(m.as_str()))
-        .map(|m| {
-            country_map
-                .get(m.as_str())
-                .map(|c| (*c).to_string())
-                .unwrap_or_else(|| m.clone())
-        })
-        .collect();
-    if out.is_empty() {
-        out.push("any".into());
-    }
-    out
-}
-
-fn map_rule_svcs(list: &[String], any_svcs: &HashSet<&str>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for s in list {
-        let mapped = if any_svcs.contains(s.as_str()) {
-            "any".to_string()
-        } else {
-            s.clone()
-        };
-        if !out.contains(&mapped) {
-            out.push(mapped);
-        }
-    }
-    if out.is_empty() {
-        out.push("any".into());
-    }
-    out
-}
-
-fn truncate_for_suffix(s: &str, suffix_len: usize) -> &str {
-    let max = 63usize.saturating_sub(suffix_len);
-    if s.len() > max {
-        &s[..max]
-    } else {
-        s
-    }
 }
 
 fn write_members(out: &mut String, tag: &str, members: &[String], indent: usize) {

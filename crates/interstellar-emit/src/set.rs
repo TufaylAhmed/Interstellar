@@ -1,3 +1,7 @@
+use crate::helpers::{
+    expand_nat_rules, normalize_optional_port, normalize_panos_port, prepare_services,
+    resolve_security_rule,
+};
 use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{AddressValue, NatType, PolicyDocument, RuleAction, ServiceValue};
 use std::collections::{HashMap, HashSet};
@@ -77,14 +81,17 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
         }
     }
 
-    let mut tcpudp_groups: Vec<(String, String, String)> = Vec::new();
-    let mut any_svcs: HashSet<&str> = HashSet::new();
+    let prep = prepare_services(doc);
 
     for s in &doc.services {
         match &s.value {
             ServiceValue::Tcp { port, source_port } => {
-                lines.push(format!("set service {} protocol tcp port {}", s.name, port));
-                if let Some(sp) = source_port {
+                lines.push(format!(
+                    "set service {} protocol tcp port {}",
+                    s.name,
+                    normalize_panos_port(port)
+                ));
+                if let Some(sp) = normalize_optional_port(source_port.as_deref()) {
                     lines.push(format!(
                         "set service {} protocol tcp source-port {}",
                         s.name, sp
@@ -92,8 +99,12 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
                 }
             }
             ServiceValue::Udp { port, source_port } => {
-                lines.push(format!("set service {} protocol udp port {}", s.name, port));
-                if let Some(sp) = source_port {
+                lines.push(format!(
+                    "set service {} protocol udp port {}",
+                    s.name,
+                    normalize_panos_port(port)
+                ));
+                if let Some(sp) = normalize_optional_port(source_port.as_deref()) {
                     lines.push(format!(
                         "set service {} protocol udp source-port {}",
                         s.name, sp
@@ -105,18 +116,22 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
                 udp_port,
                 source_port,
             } => {
-                let tcp_name = format!("{}_tcp", truncate_for_suffix(&s.name, 4));
-                let udp_name = format!("{}_udp", truncate_for_suffix(&s.name, 4));
+                let (tcp_name, udp_name) = prep
+                    .tcpudp_map
+                    .get(&s.name)
+                    .expect("prepared tcpudp entry");
                 let u_port = udp_port.as_deref().unwrap_or(port.as_str());
                 lines.push(format!(
                     "set service {} protocol tcp port {}",
-                    tcp_name, port
+                    tcp_name,
+                    normalize_panos_port(port)
                 ));
                 lines.push(format!(
                     "set service {} protocol udp port {}",
-                    udp_name, u_port
+                    udp_name,
+                    normalize_panos_port(u_port)
                 ));
-                if let Some(sp) = source_port {
+                if let Some(sp) = normalize_optional_port(source_port.as_deref()) {
                     lines.push(format!(
                         "set service {} protocol tcp source-port {}",
                         tcp_name, sp
@@ -126,35 +141,30 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
                         udp_name, sp
                     ));
                 }
-                tcpudp_groups.push((s.name.clone(), tcp_name, udp_name));
             }
             ServiceValue::Icmp { icmp_type, icmp_code } => {
                 lines.push(format!(
                     "# service '{}' is ICMP (type={:?}, code={:?}) — map to App-ID 'ping'/'icmp'",
                     s.name, icmp_type, icmp_code
                 ));
-                any_svcs.insert(s.name.as_str());
             }
             ServiceValue::Protocol { protocol } => {
                 lines.push(format!(
                     "# service '{}' is IP protocol {} — map to PAN-OS App-ID",
                     s.name, protocol
                 ));
-                any_svcs.insert(s.name.as_str());
             }
-            ServiceValue::Any => {
-                any_svcs.insert(s.name.as_str());
-            }
+            ServiceValue::Any => {}
         }
     }
 
-    for (grp, tcp_m, udp_m) in &tcpudp_groups {
+    for (grp, tcp_m, udp_m) in &prep.tcpudp_entries {
         lines.push(format!("set service-group {} members {}", grp, tcp_m));
         lines.push(format!("set service-group {} members {}", grp, udp_m));
     }
     for g in &doc.service_groups {
         for m in &g.members {
-            if !any_svcs.contains(m.as_str()) {
+            if !prep.any_svcs.contains(m.as_str()) {
                 lines.push(format!("set service-group {} members {}", g.name, m));
             }
         }
@@ -173,6 +183,7 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
     }
 
     for r in &doc.security_rules {
+        let res = resolve_security_rule(r, &country_map, &non_ip_addrs, &prep.any_svcs);
         let base = format!("set rulebase security rules {}", r.name);
         for z in &r.from_zones {
             lines.push(format!("{base} from {z}"));
@@ -180,19 +191,11 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
         for z in &r.to_zones {
             lines.push(format!("{base} to {z}"));
         }
-        for s in &r.source {
-            if non_ip_addrs.contains(s.as_str()) {
-                continue;
-            }
-            let mapped = country_map.get(s.as_str()).copied().unwrap_or(s.as_str());
-            lines.push(format!("{base} source {mapped}"));
+        for s in &res.source {
+            lines.push(format!("{base} source {s}"));
         }
-        for d in &r.destination {
-            if non_ip_addrs.contains(d.as_str()) {
-                continue;
-            }
-            let mapped = country_map.get(d.as_str()).copied().unwrap_or(d.as_str());
-            lines.push(format!("{base} destination {mapped}"));
+        for d in &res.destination {
+            lines.push(format!("{base} destination {d}"));
         }
         for u in &r.source_users {
             lines.push(format!("{base} source-user \"{u}\""));
@@ -200,13 +203,8 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
         for a in &r.application {
             lines.push(format!("{base} application {a}"));
         }
-        for s in &r.service {
-            let mapped = if any_svcs.contains(s.as_str()) {
-                "any"
-            } else {
-                s.as_str()
-            };
-            lines.push(format!("{base} service {mapped}"));
+        for s in &res.service {
+            lines.push(format!("{base} service {s}"));
         }
         if r.source_negate {
             lines.push(format!("{base} negate-source yes"));
@@ -221,13 +219,13 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
         if r.log_end {
             lines.push(format!("{base} log-end yes"));
         }
-        if r.disabled {
+        if res.disabled {
             lines.push(format!("{base} disabled yes"));
         }
         if let Some(sched) = &r.schedule {
             lines.push(format!("{base} schedule {sched}"));
         }
-        if let Some(d) = &r.description {
+        if let Some(d) = &res.description {
             lines.push(format!("{base} description \"{}\"", esc_cli(d)));
         }
         if let Some(pg) = &r.profile_group {
@@ -235,8 +233,9 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
         }
     }
 
-    for n in &doc.nat_rules {
-        let base = format!("set rulebase nat rules {}", n.name);
+    for item in &expand_nat_rules(doc, &prep) {
+        let n = item.rule;
+        let base = format!("set rulebase nat rules {}", item.name);
         for z in &n.from_zones {
             lines.push(format!("{base} from {z}"));
         }
@@ -249,8 +248,8 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
         for d in &n.destination {
             lines.push(format!("{base} destination {d}"));
         }
-        if n.service.len() == 1 && n.service[0] != "any" && !any_svcs.contains(n.service[0].as_str()) {
-            lines.push(format!("{base} service {}", n.service[0]));
+        if let Some(svc) = &item.service {
+            lines.push(format!("{base} service {svc}"));
         }
         if n.translated_source.is_some() || n.source_translation_interface.is_some() {
             if n.nat_type == NatType::Static {
@@ -307,15 +306,6 @@ pub fn emit_set_commands(doc: &PolicyDocument) -> String {
 
 fn action_str(a: RuleAction) -> &'static str {
     a.as_panos()
-}
-
-fn truncate_for_suffix(s: &str, suffix_len: usize) -> &str {
-    let max = 63usize.saturating_sub(suffix_len);
-    if s.len() > max {
-        &s[..max]
-    } else {
-        s
-    }
 }
 
 fn esc_cli(s: &str) -> String {

@@ -164,10 +164,7 @@ pub async fn ws_import_multipart(
                     .bytes()
                     .await
                     .map_err(|e| ApiError::bad(e.to_string()))?;
-                content = Some(
-                    String::from_utf8(bytes.to_vec())
-                        .map_err(|e| ApiError::bad(format!("file not utf-8: {e}")))?,
-                );
+                content = Some(interstellar_parse::decode_config_bytes(&bytes));
             }
             "vendor" => {
                 vendor = Some(

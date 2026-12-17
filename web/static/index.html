@@ -1,178 +1,423 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Interstellar</title>
+  <title>Interstellar — Firewall Policy Migration</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="shell">
+  <div class="app-shell">
     <aside class="sidebar">
-      <div class="brand">Inter<span>stellar</span></div>
-      <p class="side-lede">Projects · import · merge · edit · export</p>
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">I</span>
+            <div>
+              <div class="brand-name">Interstellar</div>
+              <div class="brand-sub">Policy Migration Workbench</div>
+            </div>
+          </div>
+          <button id="btn-theme" class="icon-only-btn" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">
+            <span id="theme-icon">☾</span>
+          </button>
+        </div>
 
-      <div class="side-actions">
-        <input id="new-project-name" type="text" placeholder="New project name" />
-        <button id="btn-create" class="primary">Create project</button>
+        <form id="create-project-form" class="create-box">
+          <input id="new-project-name" type="text" placeholder="New project name…" autocomplete="off" />
+          <button id="btn-create" class="btn btn-primary" type="submit">New project</button>
+        </form>
       </div>
 
-      <div class="side-label">Projects</div>
+      <div class="sidebar-section-label">Projects</div>
       <ul id="project-list" class="project-list"></ul>
     </aside>
 
-    <main class="main">
-      <section id="empty-state" class="empty">
-        <h1>Workspace</h1>
-        <p>Create a project, import Fortinet / Cisco / Check Point / Juniper / PAN-OS configs, merge them, edit objects and rules, then export PAN-OS XML.</p>
+    <main class="main-area">
+      <section id="empty-state" class="empty-state">
+        <div class="empty-card">
+          <div class="empty-badge">Multi-Vendor Firewall Migration</div>
+          <h1>Migration Workspace</h1>
+          <p>
+            Create a project and drop any Fortinet, Cisco ASA, Check Point, Juniper SRX, or PAN-OS configuration backup.
+            Interstellar automatically detects the source vendor, normalizes objects and policies, checks hygiene, and exports clean PAN-OS configs.
+          </p>
+          <div class="empty-hints">
+            <span>Auto-detects 5 vendors</span>
+            <span>CIDR &amp; collision normalization</span>
+            <span>Zero-install local workspace</span>
+          </div>
+        </div>
       </section>
 
-      <section id="workspace" class="hidden">
-        <header class="topbar">
-          <div>
-            <h1 id="project-title">Project</h1>
-            <div id="project-meta" class="meta"></div>
+      <section id="workspace" class="workspace hidden">
+        <header class="workspace-header">
+          <div class="header-left">
+            <div class="title-row">
+              <h1 id="project-title">Project</h1>
+              <button id="btn-rename" class="btn btn-ghost btn-sm" type="button" title="Rename project">Rename</button>
+              <span id="dirty-pill" class="pill pill-warn hidden">Unsaved edits</span>
+            </div>
+            <div id="project-meta" class="meta-line"></div>
           </div>
-          <div class="top-actions">
-            <button id="btn-save" class="primary">Save edits</button>
-            <button id="btn-dedup">Dedup</button>
-            <button id="btn-delete" class="danger">Delete</button>
+          <div class="header-actions">
+            <button id="btn-save" class="btn btn-primary" type="button" disabled>Save edits</button>
+            <button id="btn-dedup" class="btn btn-secondary" type="button">Deduplicate</button>
+            <button id="btn-delete" class="btn btn-danger-outline" type="button">Delete</button>
           </div>
         </header>
 
-        <div class="stats" id="stats"></div>
+        <div class="kpi-strip" id="stats"></div>
 
-        <div class="tabs" id="tabs">
-          <button data-tab="sources" class="active">Sources</button>
-          <button data-tab="addresses">Addresses</button>
-          <button data-tab="services">Services</button>
-          <button data-tab="rules">Security rules</button>
-          <button data-tab="nat">NAT</button>
-          <button data-tab="export">Export</button>
+        <nav class="tab-bar" id="tabs" aria-label="Workspace sections">
+          <button type="button" data-tab="sources" class="active">Sources &amp; Import</button>
+          <button type="button" data-tab="addresses">Addresses</button>
+          <button type="button" data-tab="services">Services</button>
+          <button type="button" data-tab="rules">Security Rules</button>
+          <button type="button" data-tab="nat">NAT</button>
+          <button type="button" data-tab="network">Network</button>
+          <button type="button" data-tab="export">Export &amp; Audit</button>
+        </nav>
+
+        <!-- SOURCES & IMPORT -->
+        <div id="tab-sources" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Import Configuration</h2>
+                <p class="card-sub">Drop a vendor config or backup file below — source format and vendor are detected automatically.</p>
+              </div>
+            </div>
+
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose or drop configuration file">
+              <input id="import-file" type="file" class="sr-only" accept=".conf,.cfg,.xml,.json,.set,.txt,.clish" />
+              <div class="dropzone-icon" aria-hidden="true">↑</div>
+              <div class="dropzone-title" id="dropzone-label">Drop a firewall config or backup file here, or click to browse</div>
+              <div class="dropzone-hint">Supports FortiOS (.conf), Cisco ASA (.cfg), Check Point (.json / .clish), Juniper SRX (.conf / .set), and PAN-OS (.xml / .set)</div>
+            </div>
+
+            <details class="advanced-options">
+              <summary>Advanced import options</summary>
+              <div class="advanced-grid">
+                <div class="field">
+                  <label for="import-zone-map">Zone mapping</label>
+                  <input id="import-zone-map" type="text" placeholder="wan1=untrust, internal=trust" />
+                </div>
+                <div class="field">
+                  <label for="import-vendor">Source vendor override</label>
+                  <select id="import-vendor">
+                    <option value="auto" selected>Auto-detect (Recommended)</option>
+                    <option value="fortinet">Fortinet FortiGate</option>
+                    <option value="cisco">Cisco ASA</option>
+                    <option value="checkpoint">Check Point</option>
+                    <option value="juniper">Juniper SRX</option>
+                    <option value="panos">PAN-OS / Panorama</option>
+                  </select>
+                </div>
+                <div class="field field-check">
+                  <label class="checkbox-label">
+                    <input id="import-dedup" type="checkbox" checked />
+                    <span>Deduplicate identical objects after merge</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div class="import-footer">
+              <span id="selected-file-meta" class="meta-line">No file selected</span>
+              <button id="btn-import" class="btn btn-primary" type="button" disabled>Import &amp; Merge</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Imported Sources</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Filename</th>
+                    <th>Detected Vendor</th>
+                    <th>Imported</th>
+                    <th class="num">Rules</th>
+                    <th class="num">Addresses</th>
+                    <th class="num">Services</th>
+                  </tr>
+                </thead>
+                <tbody id="sources-body"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
 
-        <div id="tab-sources" class="tab-panel">
-          <div class="panel import-panel">
-            <h2>Import &amp; merge config</h2>
-            <div class="row">
-              <div>
-                <label>Vendor</label>
-                <select id="import-vendor">
-                  <option value="auto">Auto-detect</option>
-                  <option value="fortinet">Fortinet</option>
-                  <option value="cisco">Cisco</option>
-                  <option value="checkpoint">Check Point</option>
-                  <option value="juniper">Juniper SRX</option>
-                  <option value="panos">PAN-OS</option>
-                </select>
+        <!-- ADDRESSES -->
+        <div id="tab-addresses" class="tab-panel hidden">
+          <div class="toolbar-card">
+            <div class="toolbar-left">
+              <input id="addr-search" class="search-input" type="search" placeholder="Filter addresses by name, CIDR, FQDN, or tag…" />
+            </div>
+            <div class="toolbar-right">
+              <div id="addr-pager" class="pager"></div>
+              <button id="btn-add-address" class="btn btn-primary btn-sm" type="button">+ Add Address</button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>Value</th>
+                    <th>Interface / Tags</th>
+                    <th class="actions-col"></th>
+                  </tr>
+                </thead>
+                <tbody id="addresses-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- SERVICES -->
+        <div id="tab-services" class="tab-panel hidden">
+          <div class="toolbar-card">
+            <div class="toolbar-left">
+              <input id="svc-search" class="search-input" type="search" placeholder="Filter services by name, protocol, or port…" />
+            </div>
+            <div class="toolbar-right">
+              <div id="svc-pager" class="pager"></div>
+              <button id="btn-add-service" class="btn btn-primary btn-sm" type="button">+ Add Service</button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Protocol</th>
+                    <th>Port / Spec</th>
+                    <th>Source Port</th>
+                    <th class="actions-col"></th>
+                  </tr>
+                </thead>
+                <tbody id="services-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECURITY RULES -->
+        <div id="tab-rules" class="tab-panel hidden">
+          <div class="toolbar-card">
+            <div class="toolbar-left">
+              <input id="rule-search" class="search-input" type="search" placeholder="Filter rules by name, zone, source, destination, or service…" />
+            </div>
+            <div class="toolbar-right">
+              <div id="rule-pager" class="pager"></div>
+              <button id="btn-add-rule" class="btn btn-primary btn-sm" type="button">+ Add Rule</button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>From → To</th>
+                    <th>Source</th>
+                    <th>Destination</th>
+                    <th>Service / App</th>
+                    <th>Action</th>
+                    <th>Flags</th>
+                    <th class="actions-col"></th>
+                  </tr>
+                </thead>
+                <tbody id="rules-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- NAT -->
+        <div id="tab-nat" class="tab-panel hidden">
+          <div class="toolbar-card">
+            <div class="toolbar-left">
+              <input id="nat-search" class="search-input" type="search" placeholder="Filter NAT rules by name, zone, or address…" />
+            </div>
+            <div class="toolbar-right">
+              <div id="nat-pager" class="pager"></div>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type</th>
+                    <th>From → To</th>
+                    <th>Original Src / Dst</th>
+                    <th>Service</th>
+                    <th>Translation</th>
+                  </tr>
+                </thead>
+                <tbody id="nat-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- NETWORK TOPOLOGY -->
+        <div id="tab-network" class="tab-panel hidden">
+          <div class="network-grid">
+            <div class="card table-card">
+              <div class="card-head"><h2>Interfaces</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Name</th><th>IP / CIDR</th><th>VLAN</th><th>Zone / Role</th></tr></thead>
+                  <tbody id="ifaces-body"></tbody>
+                </table>
               </div>
-              <div>
-                <label>Zone map</label>
-                <input id="import-zone-map" type="text" placeholder="wan1=untrust,internal=trust" />
+            </div>
+            <div class="card table-card">
+              <div class="card-head"><h2>Security Zones</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Zone</th><th>Interfaces</th></tr></thead>
+                  <tbody id="zones-body"></tbody>
+                </table>
               </div>
-              <div>
-                <label>File</label>
-                <input id="import-file" type="file" />
+            </div>
+            <div class="card table-card">
+              <div class="card-head"><h2>Static Routes</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Destination</th><th>Gateway</th><th>Interface</th><th class="num">Metric</th></tr></thead>
+                  <tbody id="routes-body"></tbody>
+                </table>
               </div>
-              <div class="end">
-                <label class="check"><input id="import-dedup" type="checkbox" /> Dedup after merge</label>
-                <button id="btn-import" class="primary">Import into project</button>
+            </div>
+            <div class="card table-card">
+              <div class="card-head"><h2>VPN (IKE / IPsec)</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Type</th><th>Name</th><th>Peer / Gateway</th><th>Details</th></tr></thead>
+                  <tbody id="vpn-body"></tbody>
+                </table>
               </div>
             </div>
           </div>
-          <div class="panel">
-            <h2>Imported sources</h2>
-            <table>
-              <thead><tr><th>File</th><th>Vendor</th><th>Imported</th><th>Rules</th><th>Addresses</th></tr></thead>
-              <tbody id="sources-body"></tbody>
-            </table>
-          </div>
         </div>
 
-        <div id="tab-addresses" class="tab-panel hidden">
-          <div class="panel toolbar">
-            <button id="btn-add-address">Add address</button>
-            <input id="addr-search" class="search-input" type="search" placeholder="Search addresses (name or value)..." />
-            <div id="addr-pager" class="pager"></div>
-          </div>
-          <div class="panel">
-            <table>
-              <thead><tr><th>Name</th><th>Kind</th><th>Value</th><th></th></tr></thead>
-              <tbody id="addresses-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="tab-services" class="tab-panel hidden">
-          <div class="panel toolbar">
-            <button id="btn-add-service">Add service</button>
-            <input id="svc-search" class="search-input" type="search" placeholder="Search services..." />
-            <div id="svc-pager" class="pager"></div>
-          </div>
-          <div class="panel">
-            <table>
-              <thead><tr><th>Name</th><th>Kind</th><th>Value</th><th></th></tr></thead>
-              <tbody id="services-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="tab-rules" class="tab-panel hidden">
-          <div class="panel toolbar">
-            <button id="btn-add-rule">Add rule</button>
-            <input id="rule-search" class="search-input" type="search" placeholder="Search rules (name, zone, src, dst, svc)..." />
-            <div id="rule-pager" class="pager"></div>
-          </div>
-          <div class="panel table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th><th>From</th><th>To</th><th>Source</th><th>Destination</th>
-                  <th>Service</th><th>Action</th><th>Disabled</th><th></th>
-                </tr>
-              </thead>
-              <tbody id="rules-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="tab-nat" class="tab-panel hidden">
-          <div class="panel toolbar">
-            <input id="nat-search" class="search-input" type="search" placeholder="Search NAT rules..." />
-            <div id="nat-pager" class="pager"></div>
-          </div>
-          <div class="panel">
-            <table>
-              <thead>
-                <tr><th>Name</th><th>Type</th><th>From</th><th>To</th><th>Source</th><th>Destination</th><th>Translated</th></tr>
-              </thead>
-              <tbody id="nat-body"></tbody>
-            </table>
-          </div>
-        </div>
-
+        <!-- EXPORT & AUDIT -->
         <div id="tab-export" class="tab-panel hidden">
-          <div class="panel export-actions">
-            <a id="dl-xml" class="btn-link primary" href="#">Download XML</a>
-            <a id="dl-set" class="btn-link" href="#">Download set commands</a>
-            <a id="dl-ir" class="btn-link" href="#">Download IR JSON</a>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Target Export Format</h2>
+                <p class="card-sub">Download or preview the normalized configuration for your target platform.</p>
+              </div>
+            </div>
+            <div class="export-grid">
+              <div class="export-card">
+                <div class="export-card-top">
+                  <span class="export-title">PAN-OS XML</span>
+                  <span class="pill pill-info">Palo Alto</span>
+                </div>
+                <p class="export-desc">Full PAN-OS XML tree with CIDR-normalized objects, split TCP/UDP service groups, zones, routes, security &amp; NAT rules.</p>
+                <div class="export-card-actions">
+                  <a id="dl-xml" class="btn btn-primary btn-sm" href="#">Download .xml</a>
+                  <button class="btn btn-secondary btn-sm" type="button" data-preview="xml">Preview</button>
+                </div>
+              </div>
+
+              <div class="export-card">
+                <div class="export-card-top">
+                  <span class="export-title">PAN-OS CLI Set</span>
+                  <span class="pill pill-info">CLI</span>
+                </div>
+                <p class="export-desc">Idempotent PAN-OS <code>set</code> configuration commands ready for CLI paste or automation pipelines.</p>
+                <div class="export-card-actions">
+                  <a id="dl-set" class="btn btn-primary btn-sm" href="#">Download .set.txt</a>
+                  <button class="btn btn-secondary btn-sm" type="button" data-preview="set">Preview</button>
+                </div>
+              </div>
+
+              <div class="export-card">
+                <div class="export-card-top">
+                  <span class="export-title">Normalized IR (JSON)</span>
+                  <span class="pill pill-neutral">IR</span>
+                </div>
+                <p class="export-desc">Vendor-neutral PolicyDocument JSON capturing every address, service, rule, NAT, interface, zone, and route.</p>
+                <div class="export-card-actions">
+                  <a id="dl-ir" class="btn btn-secondary btn-sm" href="#">Download .json</a>
+                  <button class="btn btn-secondary btn-sm" type="button" data-preview="ir">Preview</button>
+                </div>
+              </div>
+            </div>
           </div>
-          <div class="panel">
-            <h2>Validation</h2>
-            <pre id="validation-out"></pre>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Validation</h2>
+                <p class="card-sub">Schema, CIDR, reference integrity, and PAN-OS compatibility checks.</p>
+              </div>
+              <div id="validation-summary" class="severity-strip"></div>
+            </div>
+            <div class="toolbar-inline">
+              <select id="val-filter" class="select-sm">
+                <option value="all">All severities</option>
+                <option value="error">Errors only</option>
+                <option value="warning">Warnings only</option>
+                <option value="info">Info only</option>
+              </select>
+              <div id="val-pager" class="pager"></div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Severity</th><th>Code</th><th>Object</th><th>Message</th></tr></thead>
+                <tbody id="validation-body"></tbody>
+              </table>
+            </div>
           </div>
-          <div class="panel">
-            <h2>Analysis</h2>
-            <pre id="analysis-out"></pre>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Policy Hygiene &amp; Shadow Analysis</h2>
+                <p class="card-sub">Unused objects, CIDR/cross-action shadowing, overly broad rules, and duplicates.</p>
+              </div>
+              <button id="btn-toggle-md" class="btn btn-secondary btn-sm" type="button">View Markdown Report</button>
+            </div>
+            <div id="analysis-cards" class="analysis-grid"></div>
+            <div id="analysis-md-wrap" class="md-wrap hidden">
+              <pre id="analysis-out" class="code-pre"></pre>
+            </div>
           </div>
         </div>
       </section>
     </main>
   </div>
-  <div id="toast" class="toast hidden"></div>
+
+  <!-- SLIDE-OVER EDITOR / PREVIEW DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-header">
+      <h2 id="drawer-title">Edit</h2>
+      <button id="drawer-close" class="icon-only-btn" type="button" aria-label="Close drawer">✕</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-footer" class="drawer-footer"></div>
+  </aside>
+
+  <div id="toast" class="toast hidden" role="status"></div>
   <script src="/app.js"></script>
 </body>
 </html>

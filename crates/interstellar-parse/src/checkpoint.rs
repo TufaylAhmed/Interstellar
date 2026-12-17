@@ -29,6 +29,7 @@ fn parse_checkpoint_json(text: &str) -> Result<PolicyDocument> {
 
     let mut seen_uids: HashSet<String> = HashSet::new();
     ingest_json_value(&mut doc, &v, &mut seen_uids, &uid_map);
+    crate::builtins::materialize_builtin_services(&mut doc);
     doc.normalize_names(63);
     Ok(doc)
 }
@@ -634,6 +635,8 @@ fn parse_checkpoint_set(text: &str) -> Result<PolicyDocument> {
             _ => {}
         }
     }
+    crate::builtins::materialize_builtin_services(&mut doc);
+    doc.normalize_names(63);
     Ok(doc)
 }
 

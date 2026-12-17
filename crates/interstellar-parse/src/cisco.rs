@@ -463,6 +463,7 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
         }
     }
 
+    crate::builtins::materialize_builtin_services(&mut doc);
     Ok(doc)
 }
 

@@ -215,6 +215,72 @@ impl NameAllocator {
     }
 }
 
+/// Decode raw vendor backup bytes tolerantly:
+/// 1. UTF-8 with optional BOM (`0xEF 0xBB 0xBF`)
+/// 2. UTF-16LE BOM (`0xFF 0xFE`) or UTF-16BE BOM (`0xFE 0xFF`)
+/// 3. Lossy/Windows-1252/Latin-1 single-byte fallback when strict UTF-8 fails
+///    (e.g., PuTTY/TeraTerm logs or Windows comments with extended characters).
+pub fn decode_config_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let s = String::from_utf16_lossy(&units);
+        return s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        let s = String::from_utf16_lossy(&units);
+        return s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string();
+    }
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string(),
+        Err(_) => {
+            // Map single-byte Windows-1252 / ISO-8859-1 directly to Unicode scalar values
+            // so printable comments/descriptions survive intact without rejecting the backup.
+            slice.iter().map(|&b| decode_win1252_byte(b)).collect()
+        }
+    }
+}
+
+fn decode_win1252_byte(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        other => other as char,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +302,32 @@ mod tests {
         assert_eq!(
             parse_forti_portrange("443:1024-65535"),
             ("443".into(), Some("1024-65535".into()))
+        );
+    }
+
+    #[test]
+    fn decodes_bom_utf16_and_latin1_bytes() {
+        assert_eq!(
+            decode_config_bytes(b"\xEF\xBB\xBF#config-version=FG"),
+            "#config-version=FG"
+        );
+        let mut utf16le = vec![0xFFu8, 0xFE];
+        for u in "config system global".encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_config_bytes(&utf16le), "config system global");
+
+        let mut utf16be = vec![0xFEu8, 0xFF];
+        for u in "set comment ok".encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_config_bytes(&utf16be), "set comment ok");
+
+        // Windows-1252 / Latin-1 fallback (e.g. café + smart quote)
+        let latin = b"set comment \"caf\xE9 \x93prod\x94\"";
+        assert_eq!(
+            decode_config_bytes(latin),
+            "set comment \"café \u{201C}prod\u{201D}\""
         );
     }
 }

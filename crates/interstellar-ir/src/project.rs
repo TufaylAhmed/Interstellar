@@ -142,7 +142,13 @@ pub fn write_project(dir: &Path, project: &StoredProject) -> Result<(), ProjectE
     validate_project_id(&project.id)?;
     ensure_dir(dir)?;
     let path = dir.join(format!("{}.json", project.id));
-    fs::write(&path, serde_json::to_string_pretty(project)?)?;
+    let tmp = dir.join(format!(".{}.{}.tmp", project.id, Uuid::new_v4()));
+    let json = serde_json::to_string_pretty(project)?;
+    fs::write(&tmp, json)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 

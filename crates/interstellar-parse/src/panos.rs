@@ -6,7 +6,7 @@ use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{
     AddressGroup, AddressObject, AddressValue, IkeGateway, IpsecTunnel, NatRule, NatType,
     PolicyDocument, RuleAction, SecurityProfileGroup, SecurityRule, SecurityZone, ServiceGroup,
-    ServiceObject, ServiceValue, Vendor,
+    ServiceObject, ServiceValue, StaticRoute, Vendor,
 };
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -79,11 +79,15 @@ fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
     let mut nat_disabled = false;
     let mut nat_desc: Option<String> = None;
 
-    // Zone / VPN / profiles
+    // Zone / VPN / profiles / static routes
     let mut zone_ifs: Vec<String> = Vec::new();
     let mut ike_peer: Option<String> = None;
     let mut ipsec_gw: Option<String> = None;
     let mut pgrp: BTreeMap<String, String> = BTreeMap::new();
+    let mut route_dst: Option<String> = None;
+    let mut route_gw: Option<String> = None;
+    let mut route_if: Option<String> = None;
+    let mut route_metric: Option<u32> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -167,6 +171,12 @@ fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
                         "profile-group" => {
                             pgrp.clear();
                         }
+                        "static-route" => {
+                            route_dst = None;
+                            route_gw = None;
+                            route_if = None;
+                            route_metric = None;
+                        }
                         _ => {}
                     }
                 }
@@ -177,34 +187,38 @@ fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
                     && stack.iter().any(|s| s == "protocol" || s == "service")
                 {
                     svc_proto = Some(name.clone());
-                } else if matches!(
-                    name.as_str(),
-                    "ip-netmask"
-                        | "fqdn"
-                        | "ip-range"
-                        | "ip-wildcard"
-                        | "description"
-                        | "port"
-                        | "source-port"
-                        | "action"
-                        | "disabled"
-                        | "log-start"
-                        | "log-end"
-                        | "negate-source"
-                        | "negate-destination"
-                        | "translated-address"
-                        | "translated-port"
-                        | "interface"
-                        | "ip"
-                        | "gateway"
-                        | "virus"
-                        | "spyware"
-                        | "vulnerability"
-                        | "url-filtering"
-                        | "file-blocking"
-                        | "wildfire-analysis"
-                        | "hostname"
-                ) {
+                } else if (name == "destination" && stack.iter().any(|s| s == "static-route"))
+                    || matches!(
+                        name.as_str(),
+                        "ip-netmask"
+                            | "fqdn"
+                            | "ip-range"
+                            | "ip-wildcard"
+                            | "description"
+                            | "port"
+                            | "source-port"
+                            | "action"
+                            | "disabled"
+                            | "log-start"
+                            | "log-end"
+                            | "negate-source"
+                            | "negate-destination"
+                            | "translated-address"
+                            | "translated-port"
+                            | "interface"
+                            | "ip"
+                            | "ip-address"
+                            | "metric"
+                            | "gateway"
+                            | "virus"
+                            | "spyware"
+                            | "vulnerability"
+                            | "url-filtering"
+                            | "file-blocking"
+                            | "wildfire-analysis"
+                            | "hostname"
+                    )
+                {
                     text_buf.clear();
                     in_list_tag = Some(name.clone());
                 }
@@ -358,7 +372,18 @@ fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
                             "interface" => {
                                 if stack.iter().any(|s| s == "source-translation") {
                                     nat_tsrc_if = Some(PolicyDocument::sanitize_name(&val));
+                                } else if stack.iter().any(|s| s == "static-route") {
+                                    route_if = Some(PolicyDocument::sanitize_name(&val));
                                 }
+                            }
+                            "destination" if stack.iter().any(|s| s == "static-route") => {
+                                route_dst = Some(normalize_cidr(&val, None));
+                            }
+                            "ip-address" if stack.iter().any(|s| s == "static-route") => {
+                                route_gw = Some(val);
+                            }
+                            "metric" if stack.iter().any(|s| s == "static-route") => {
+                                route_metric = val.parse::<u32>().ok();
                             }
                             "ip" => ike_peer = Some(val),
                             "gateway" => ipsec_gw = Some(val),
@@ -525,6 +550,17 @@ fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
                                 file_blocking: pgrp.remove("file-blocking"),
                                 wildfire: pgrp.remove("wildfire-analysis"),
                             });
+                        } else if parent == "static-route" {
+                            if let Some(dst) = route_dst.take() {
+                                doc.static_routes.push(StaticRoute {
+                                    name: Some(PolicyDocument::sanitize_name(&current_entry)),
+                                    destination: dst,
+                                    gateway: route_gw.take(),
+                                    interface: route_if.take(),
+                                    distance: route_metric.take(),
+                                    description: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -565,6 +601,7 @@ fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
         buf.clear();
     }
 
+    crate::builtins::materialize_builtin_services(&mut doc);
     doc.normalize_names(63);
     Ok(doc)
 }
@@ -577,11 +614,73 @@ fn is_rule_kind(stack: &[String], kinds: &[&str]) -> bool {
         .is_some_and(|gp| kinds.contains(&gp.as_str()))
 }
 
-/// Parse PAN-OS / Panorama `set`-format configuration lines.
+/// Flatten PAN-OS CLI curly-brace configs (`policy { panorama { address { ... } } }`)
+/// into canonical `set ...` lines so `parse_panos_set` handles both formats identically.
+fn flatten_panos_braces(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed == "}" {
+            stack.pop();
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix('{') {
+            let toks = tokenize(prefix.trim());
+            stack.push(toks.join(" "));
+            continue;
+        }
+        if let (Some(lb), Some(rb)) = (trimmed.find('['), trimmed.rfind(']')) {
+            if lb < rb {
+                let key = trimmed[..lb].trim();
+                for item in tokenize(&trimmed[lb + 1..rb]) {
+                    let mut line = String::from("set ");
+                    for s in &stack {
+                        if !s.is_empty() {
+                            line.push_str(s);
+                            line.push(' ');
+                        }
+                    }
+                    if !key.is_empty() {
+                        line.push_str(key);
+                        line.push(' ');
+                    }
+                    line.push_str(&item);
+                    out.push(line);
+                }
+                continue;
+            }
+        }
+        let mut line = String::from("set ");
+        for s in &stack {
+            if !s.is_empty() {
+                line.push_str(s);
+                line.push(' ');
+            }
+        }
+        line.push_str(trimmed);
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// Parse PAN-OS / Panorama `set` and CLI brace-hierarchy configuration lines.
 fn parse_panos_set(text: &str) -> Result<PolicyDocument> {
     let mut doc = PolicyDocument::new(Vendor::Panos);
-    for raw in text.lines() {
-        let line = raw.trim();
+    let expanded;
+    let lines_src: &str = if !text.lines().any(|l| l.trim_start().starts_with("set "))
+        && text.contains('{')
+    {
+        expanded = flatten_panos_braces(text);
+        &expanded
+    } else {
+        text
+    };
+    for raw in lines_src.lines() {
+        let line = raw.trim().trim_end_matches(';').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -590,24 +689,23 @@ fn parse_panos_set(text: &str) -> Result<PolicyDocument> {
             continue;
         }
 
-        // Normalize prefix: skip `shared`, `vsys <name>`, or `device-group <name>`
+        // Normalize hierarchy prefixes: `policy`, `panorama`, `config`, `shared`,
+        // `vsys <name>`, `device-group <name>`, `devices <name>`, `pre-rulebase`,
+        // `post-rulebase`, `rulebase`.
         let mut idx = 1usize;
-        if toks.get(idx).map(|s| s.as_str()) == Some("shared") {
-            idx += 1;
-        } else if matches!(
-            toks.get(idx).map(|s| s.as_str()),
-            Some("vsys") | Some("device-group")
-        ) && idx + 1 < toks.len()
-        {
-            idx += 2;
-        }
-
-        // Also skip `pre-rulebase` / `post-rulebase` / `rulebase`
-        if matches!(
-            toks.get(idx).map(|s| s.as_str()),
-            Some("pre-rulebase") | Some("post-rulebase") | Some("rulebase")
-        ) {
-            idx += 1;
+        while idx < toks.len() {
+            match toks[idx].as_str() {
+                "policy" | "panorama" | "config" | "shared" | "pre-rulebase"
+                | "post-rulebase" | "rulebase" => idx += 1,
+                "vsys" | "device-group" | "devices" | "entry" => {
+                    if idx + 1 < toks.len() {
+                        idx += 2;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
         }
 
         let rest = &toks[idx..];
@@ -780,6 +878,7 @@ fn parse_panos_set(text: &str) -> Result<PolicyDocument> {
             _ => {}
         }
     }
+    crate::builtins::materialize_builtin_services(&mut doc);
     doc.normalize_names(63);
     Ok(doc)
 }

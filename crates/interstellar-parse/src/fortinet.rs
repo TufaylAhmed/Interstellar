@@ -14,6 +14,8 @@ enum Block {
     Global,
     Interface,
     Zone,
+    Sdwan,
+    SdwanMembers,
     Address,
     AddrGrp,
     Service,
@@ -120,9 +122,12 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
     // Central SNAT staging
     let mut csnat: Option<NatRule> = None;
 
-    // Interface / Zone / Route / Schedule / VPN / Profile staging
+    // Interface / Zone / SD-WAN / Route / Schedule / VPN / Profile staging
     let mut iface: Option<NetworkInterface> = None;
     let mut zone: Option<SecurityZone> = None;
+    let mut sdwan_mem_active = false;
+    let mut sdwan_mem_if: Option<String> = None;
+    let mut sdwan_mem_zone: Option<String> = None;
     let mut route: Option<StaticRoute> = None;
     let mut sched: Option<ScheduleObject> = None;
     let mut ike: Option<IkeGateway> = None;
@@ -145,7 +150,13 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
         match toks[0].as_str() {
             "config" => {
                 let path = toks[1..].join(" ").to_ascii_lowercase();
-                let block = if !stack.is_empty() {
+                let block = if stack.as_slice() == [Block::Sdwan] {
+                    match path.as_str() {
+                        "zone" => Block::Zone,
+                        "members" => Block::SdwanMembers,
+                        _ => Block::Other,
+                    }
+                } else if !stack.is_empty() {
                     // Nested config inside an outer config block (e.g. ssl-ssh-profile -> https)
                     Block::Other
                 } else {
@@ -153,6 +164,7 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                         "system global" => Block::Global,
                         "system interface" => Block::Interface,
                         "system zone" => Block::Zone,
+                        "system sdwan" => Block::Sdwan,
                         "firewall address" => Block::Address,
                         "firewall addrgrp" => Block::AddrGrp,
                         "firewall service custom" => Block::Service,
@@ -175,7 +187,7 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
             }
             "edit" => {
                 let top = stack.last().copied();
-                if matches!(top, None | Some(Block::Other) | Some(Block::Global)) {
+                if matches!(top, None | Some(Block::Other) | Some(Block::Global) | Some(Block::Sdwan)) {
                     continue;
                 }
                 let raw_name = unquote(
@@ -284,6 +296,11 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                             interfaces: vec![],
                             description: None,
                         });
+                    }
+                    Some(Block::SdwanMembers) => {
+                        sdwan_mem_active = true;
+                        sdwan_mem_if = None;
+                        sdwan_mem_zone = None;
                     }
                     Some(Block::StaticRoute) => {
                         route = Some(StaticRoute {
@@ -610,6 +627,12 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                             _ => {}
                         }
                     }
+                } else if top == Some(Block::SdwanMembers) && sdwan_mem_active {
+                    match key {
+                        "interface" => sdwan_mem_if = Some(PolicyDocument::sanitize_name(&joined)),
+                        "zone" => sdwan_mem_zone = Some(PolicyDocument::sanitize_name(&joined)),
+                        _ => {}
+                    }
                 } else if top == Some(Block::StaticRoute) {
                     if let Some(rt) = route.as_mut() {
                         match key {
@@ -674,9 +697,10 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
             }
             "next" | "end" => {
                 let top = stack.last().copied();
-                let should_flush =
-                    !matches!(top, None | Some(Block::Other) | Some(Block::Global))
-                        && (toks[0] == "next" || current_raw_name.is_some());
+                let should_flush = !matches!(
+                    top,
+                    None | Some(Block::Other) | Some(Block::Global) | Some(Block::Sdwan)
+                ) && (toks[0] == "next" || current_raw_name.is_some());
 
                 if should_flush {
                     if addr_active {
@@ -720,6 +744,39 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                                         mask: parts.next().unwrap_or("0.0.0.0").into(),
                                     }
                                 }
+                                "interface-subnet" => {
+                                    if let Some(sub) = addr_subnet.take() {
+                                        AddressValue::IpNetmask { value: sub }
+                                    } else {
+                                        let if_ref = addr_assoc_if
+                                            .as_deref()
+                                            .unwrap_or(name.as_str());
+                                        if let Some(found) = doc.interfaces.iter().find(|i| {
+                                            i.name.eq_ignore_ascii_case(if_ref)
+                                                || name.eq_ignore_ascii_case(&i.name)
+                                        }) {
+                                            if let Some(ip) = found.ip.as_deref() {
+                                                AddressValue::IpNetmask {
+                                                    value: ip.to_string(),
+                                                }
+                                            } else {
+                                                doc.warnings.push(format!(
+                                                    "address '{name}' (interface-subnet '{if_ref}') has no interface IP; defaulted to 0.0.0.0/0"
+                                                ));
+                                                AddressValue::IpNetmask {
+                                                    value: "0.0.0.0/0".into(),
+                                                }
+                                            }
+                                        } else {
+                                            doc.warnings.push(format!(
+                                                "address '{name}' (type 'interface-subnet') had no subnet; defaulted to 0.0.0.0/0"
+                                            ));
+                                            AddressValue::IpNetmask {
+                                                value: "0.0.0.0/0".into(),
+                                            }
+                                        }
+                                    }
+                                }
                                 _ => {
                                     if let Some(fqdn) = addr_fqdn.take() {
                                         if fqdn.contains('*') {
@@ -744,22 +801,25 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                                     }
                                 }
                             };
-                            doc.addresses.push(AddressObject {
-                                name,
-                                value,
-                                description: addr_comment.take(),
-                                tags: vec![],
-                                associated_interface: addr_assoc_if.take(),
-                            });
+                            upsert_address(
+                                &mut doc,
+                                AddressObject {
+                                    name,
+                                    value,
+                                    description: addr_comment.take(),
+                                    tags: vec![],
+                                    associated_interface: addr_assoc_if.take(),
+                                },
+                            );
                         }
                         addr_active = false;
                     }
 
                     if let Some(g) = agrp.take() {
-                        doc.address_groups.push(g);
+                        upsert_address_group(&mut doc, g);
                     }
                     if let Some(g) = vgrp.take() {
-                        doc.address_groups.push(g);
+                        upsert_address_group(&mut doc, g);
                     }
 
                     if let Some(mut s) = svc.take() {
@@ -791,7 +851,7 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                             },
                             _ => ServiceValue::Any,
                         };
-                        doc.services.push(s);
+                        upsert_service(&mut doc, s);
                         svc_proto = None;
                         svc_tcp = None;
                         svc_udp = None;
@@ -801,7 +861,7 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                     }
 
                     if let Some(g) = sgrp.take() {
-                        doc.service_groups.push(g);
+                        upsert_service_group(&mut doc, g);
                     }
 
                     if let Some(mut r) = rule.take() {
@@ -958,10 +1018,27 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
                         doc.nat_rules.push(n);
                     }
                     if let Some(i) = iface.take() {
-                        doc.interfaces.push(i);
+                        upsert_interface(&mut doc, i);
                     }
                     if let Some(z) = zone.take() {
-                        doc.zones.push(z);
+                        upsert_zone(&mut doc, z);
+                    }
+                    if sdwan_mem_active {
+                        if let Some(if_name) = sdwan_mem_if.take() {
+                            let zname = sdwan_mem_zone
+                                .take()
+                                .unwrap_or_else(|| "virtual-wan-link".into());
+                            upsert_zone(
+                                &mut doc,
+                                SecurityZone {
+                                    name: zname,
+                                    interfaces: vec![if_name],
+                                    description: Some("FortiGate SD-WAN zone".into()),
+                                },
+                            );
+                        }
+                        sdwan_mem_zone = None;
+                        sdwan_mem_active = false;
                     }
                     if let Some(rt) = route.take() {
                         doc.static_routes.push(rt);
@@ -992,7 +1069,106 @@ pub fn parse_fortinet(text: &str) -> Result<PolicyDocument> {
         }
     }
 
+    for z in &doc.zones {
+        for ifn in &z.interfaces {
+            if let Some(iface) = doc
+                .interfaces
+                .iter_mut()
+                .find(|i| i.name == *ifn && i.zone.is_none())
+            {
+                iface.zone = Some(z.name.clone());
+            }
+        }
+    }
+
+    crate::builtins::materialize_builtin_services(&mut doc);
     Ok(doc)
+}
+
+fn upsert_address(doc: &mut PolicyDocument, obj: AddressObject) {
+    if let Some(existing) = doc.addresses.iter_mut().find(|a| a.name == obj.name) {
+        *existing = obj;
+    } else {
+        doc.addresses.push(obj);
+    }
+}
+
+fn upsert_address_group(doc: &mut PolicyDocument, grp: AddressGroup) {
+    if let Some(existing) = doc.address_groups.iter_mut().find(|g| g.name == grp.name) {
+        for m in grp.members {
+            if !existing.members.contains(&m) {
+                existing.members.push(m);
+            }
+        }
+        if grp.description.is_some() {
+            existing.description = grp.description;
+        }
+    } else {
+        doc.address_groups.push(grp);
+    }
+}
+
+fn upsert_service(doc: &mut PolicyDocument, svc: ServiceObject) {
+    if let Some(existing) = doc.services.iter_mut().find(|s| s.name == svc.name) {
+        *existing = svc;
+    } else {
+        doc.services.push(svc);
+    }
+}
+
+fn upsert_service_group(doc: &mut PolicyDocument, grp: ServiceGroup) {
+    if let Some(existing) = doc.service_groups.iter_mut().find(|g| g.name == grp.name) {
+        for m in grp.members {
+            if !existing.members.contains(&m) {
+                existing.members.push(m);
+            }
+        }
+        if grp.description.is_some() {
+            existing.description = grp.description;
+        }
+    } else {
+        doc.service_groups.push(grp);
+    }
+}
+
+fn upsert_interface(doc: &mut PolicyDocument, iface: NetworkInterface) {
+    if let Some(existing) = doc.interfaces.iter_mut().find(|i| i.name == iface.name) {
+        if iface.ip.is_some() {
+            existing.ip = iface.ip;
+        }
+        if iface.vlan_id.is_some() {
+            existing.vlan_id = iface.vlan_id;
+        }
+        if iface.parent.is_some() {
+            existing.parent = iface.parent;
+        }
+        if iface.zone.is_some() {
+            existing.zone = iface.zone;
+        }
+        if iface.role.is_some() {
+            existing.role = iface.role;
+        }
+        if iface.description.is_some() {
+            existing.description = iface.description;
+        }
+    } else {
+        doc.interfaces.push(iface);
+    }
+}
+
+fn upsert_zone(doc: &mut PolicyDocument, zone: SecurityZone) {
+    if let Some(existing) = doc.zones.iter_mut().find(|z| z.name == zone.name) {
+        for iface in zone.interfaces {
+            if !existing.interfaces.contains(&iface) {
+                existing.interfaces.push(iface);
+            }
+        }
+        if zone.description.is_some() {
+            existing.description = zone.description;
+        }
+    } else {
+        doc.zones.push(zone);
+    }
 }
 
 fn normalize_zone(z: &str) -> String {

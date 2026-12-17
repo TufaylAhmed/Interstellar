@@ -289,7 +289,7 @@ async fn convert_handler(
     state
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(built.id.clone(), built);
     Ok(Json(response))
 }
@@ -317,10 +317,7 @@ async fn upload_handler(
                     .bytes()
                     .await
                     .map_err(|e| ApiError::bad(e.to_string()))?;
-                content = Some(
-                    String::from_utf8(bytes.to_vec())
-                        .map_err(|e| ApiError::bad(format!("file not utf-8: {e}")))?,
-                );
+                content = Some(interstellar_parse::decode_config_bytes(&bytes));
             }
             "vendor" => {
                 vendor = Some(
@@ -399,7 +396,7 @@ async fn diff_handler(Json(req): Json<DiffRequest>) -> Result<Json<serde_json::V
 }
 
 async fn list_memory_projects(State(state): State<AppState>) -> Json<Vec<ProjectMeta>> {
-    let guard = state.projects.lock().unwrap();
+    let guard = state.projects.lock().unwrap_or_else(|e| e.into_inner());
     let list = guard
         .values()
         .map(|p| ProjectMeta {
@@ -415,7 +412,7 @@ async fn get_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let guard = state.projects.lock().unwrap();
+    let guard = state.projects.lock().unwrap_or_else(|e| e.into_inner());
     let p = guard
         .get(&id)
         .ok_or_else(|| ApiError::not_found("project not found"))?;
@@ -433,7 +430,7 @@ async fn get_project_xml(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let guard = state.projects.lock().unwrap();
+    let guard = state.projects.lock().unwrap_or_else(|e| e.into_inner());
     let p = guard
         .get(&id)
         .ok_or_else(|| ApiError::not_found("project not found"))?;
@@ -448,7 +445,7 @@ async fn get_project_set(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let guard = state.projects.lock().unwrap();
+    let guard = state.projects.lock().unwrap_or_else(|e| e.into_inner());
     let p = guard
         .get(&id)
         .ok_or_else(|| ApiError::not_found("project not found"))?;
@@ -463,7 +460,7 @@ async fn get_project_report(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let guard = state.projects.lock().unwrap();
+    let guard = state.projects.lock().unwrap_or_else(|e| e.into_inner());
     let p = guard
         .get(&id)
         .ok_or_else(|| ApiError::not_found("project not found"))?;
@@ -508,7 +505,7 @@ async fn disk_save_from_memory(
     Json(req): Json<DiskSaveRequest>,
 ) -> Result<Json<StoredProject>, ApiError> {
     let (name, doc) = {
-        let guard = state.projects.lock().unwrap();
+        let guard = state.projects.lock().unwrap_or_else(|e| e.into_inner());
         let p = guard
             .get(&req.id)
             .ok_or_else(|| ApiError::not_found("memory project not found"))?;

@@ -1,5 +1,6 @@
 //! Emit PAN-OS XML, `set`-commands, and pluggable target formats from IR; IR transforms.
 
+mod helpers;
 mod set;
 mod transform;
 mod validate;
@@ -12,7 +13,7 @@ pub use transform::{apply_zone_map, dedup_objects, parse_zone_map, DedupReport};
 pub use validate::validate_document;
 pub use xml::emit_panos_xml;
 
-/// Pluggable output target interface (PAN-OS XML, PAN-OS set, and future targets such as WiJungle `.wjbak`).
+/// Pluggable output target interface (PAN-OS XML, PAN-OS set, and custom target formats).
 pub trait TargetEmitter {
     fn name(&self) -> &'static str;
     fn file_extension(&self) -> &'static str;

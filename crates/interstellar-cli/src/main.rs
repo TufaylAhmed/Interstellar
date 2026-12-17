@@ -47,6 +47,9 @@ enum Commands {
         /// Save as named project under ~/.interstellar/projects
         #[arg(long)]
         save_as: Option<String>,
+        /// Fail with non-zero exit code before emitting if validation finds any error
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
     /// Convert every config file in a directory
     Batch {
@@ -209,6 +212,7 @@ async fn main() -> Result<()> {
             zone_map,
             dedup,
             save_as,
+            strict,
         } => cmd_convert(
             &input,
             output.as_deref(),
@@ -219,6 +223,7 @@ async fn main() -> Result<()> {
             zone_map.as_deref(),
             dedup,
             save_as.as_deref(),
+            strict,
         )?,
         Commands::Batch {
             input_dir,
@@ -344,11 +349,12 @@ fn cmd_convert(
     zone_map: Option<&str>,
     dedup: bool,
     save_as: Option<&str>,
+    strict: bool,
 ) -> Result<()> {
     let mut doc = load_doc(input, vendor)?;
     transform_doc(&mut doc, zone_map, dedup);
 
-    if do_validate {
+    if do_validate || strict {
         let report = validate_document(&doc);
         eprintln!(
             "validation: {} issue(s), {} error(s)",
@@ -360,6 +366,10 @@ fn cmd_convert(
                 "  [{:?}] {}: {}",
                 issue.severity, issue.code, issue.message
             );
+        }
+        if strict && report.error_count() > 0 {
+            eprintln!("strict mode: aborting emission due to {} validation error(s)", report.error_count());
+            std::process::exit(2);
         }
     }
 
@@ -444,6 +454,7 @@ fn cmd_batch(
                 zone_map,
                 dedup,
                 None,
+                false,
             ) {
                 Ok(()) => count += 1,
                 Err(e) => eprintln!("skip {}: {e:#}", path.display()),
@@ -599,6 +610,10 @@ fn resolve_static_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
         return Ok(p);
     }
     let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/out"),
+        PathBuf::from("web/out"),
+        PathBuf::from("../web/out"),
+        PathBuf::from("../../web/out"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/static"),
         PathBuf::from("web/static"),
         PathBuf::from("../web/static"),

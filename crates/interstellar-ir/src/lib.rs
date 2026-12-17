@@ -602,20 +602,297 @@ impl PolicyDocument {
         renames
     }
 
-    pub fn merge(&mut self, other: PolicyDocument) {
-        self.addresses.extend(other.addresses);
-        self.address_groups.extend(other.address_groups);
-        self.services.extend(other.services);
-        self.service_groups.extend(other.service_groups);
+    /// Merge another `PolicyDocument` into `self` safely without cross-wiring colliding names.
+    /// Objects with matching name and definition are deduplicated; objects with matching name
+    /// but conflicting definitions are renamed (`<name>_2`, max 63 chars) and all references in
+    /// `other` are rewritten before appending.
+    pub fn merge(&mut self, mut other: PolicyDocument) {
+        let mut used_addr: HashSet<String> = self
+            .addresses
+            .iter()
+            .map(|a| a.name.clone())
+            .chain(self.address_groups.iter().map(|g| g.name.clone()))
+            .collect();
+        let existing_addrs: HashMap<String, AddressValue> = self
+            .addresses
+            .iter()
+            .map(|a| (a.name.clone(), a.value.clone()))
+            .collect();
+        let existing_addr_groups: HashMap<String, Vec<String>> = self
+            .address_groups
+            .iter()
+            .map(|g| (g.name.clone(), g.members.clone()))
+            .collect();
+
+        let mut addr_renames: HashMap<String, String> = HashMap::new();
+        let mut keep_addrs = Vec::with_capacity(other.addresses.len());
+        for mut a in other.addresses {
+            if let Some(ev) = existing_addrs.get(&a.name) {
+                if ev == &a.value {
+                    continue;
+                }
+            }
+            if used_addr.contains(&a.name) {
+                let old = a.name.clone();
+                let base = Self::sanitize_name_max(&old, 63);
+                let unique = alloc_unique(&base, &mut used_addr, 63);
+                self.warnings.push(format!(
+                    "merge: renamed colliding address '{}' -> '{}'",
+                    old, unique
+                ));
+                addr_renames.insert(old, unique.clone());
+                a.name = unique;
+            } else {
+                used_addr.insert(a.name.clone());
+            }
+            keep_addrs.push(a);
+        }
+
+        let mut keep_addr_groups = Vec::with_capacity(other.address_groups.len());
+        for mut g in other.address_groups {
+            if !addr_renames.is_empty() {
+                rewrite_refs(&mut g.members, &addr_renames);
+            }
+            if let Some(em) = existing_addr_groups.get(&g.name) {
+                if em == &g.members {
+                    continue;
+                }
+            }
+            if used_addr.contains(&g.name) {
+                let old = g.name.clone();
+                let base = Self::sanitize_name_max(&old, 63);
+                let unique = alloc_unique(&base, &mut used_addr, 63);
+                self.warnings.push(format!(
+                    "merge: renamed colliding address-group '{}' -> '{}'",
+                    old, unique
+                ));
+                addr_renames.insert(old, unique.clone());
+                g.name = unique;
+            } else {
+                used_addr.insert(g.name.clone());
+            }
+            keep_addr_groups.push(g);
+        }
+        if !addr_renames.is_empty() {
+            for g in &mut keep_addr_groups {
+                rewrite_refs(&mut g.members, &addr_renames);
+            }
+        }
+
+        let mut used_svc: HashSet<String> = self
+            .services
+            .iter()
+            .map(|s| s.name.clone())
+            .chain(self.service_groups.iter().map(|g| g.name.clone()))
+            .collect();
+        let existing_svcs: HashMap<String, ServiceValue> = self
+            .services
+            .iter()
+            .map(|s| (s.name.clone(), s.value.clone()))
+            .collect();
+        let existing_svc_groups: HashMap<String, Vec<String>> = self
+            .service_groups
+            .iter()
+            .map(|g| (g.name.clone(), g.members.clone()))
+            .collect();
+
+        let mut svc_renames: HashMap<String, String> = HashMap::new();
+        let mut keep_svcs = Vec::with_capacity(other.services.len());
+        for mut s in other.services {
+            if let Some(ev) = existing_svcs.get(&s.name) {
+                if ev == &s.value {
+                    continue;
+                }
+            }
+            if used_svc.contains(&s.name) {
+                let old = s.name.clone();
+                let base = Self::sanitize_name_max(&old, 63);
+                let unique = alloc_unique(&base, &mut used_svc, 63);
+                self.warnings.push(format!(
+                    "merge: renamed colliding service '{}' -> '{}'",
+                    old, unique
+                ));
+                svc_renames.insert(old, unique.clone());
+                s.name = unique;
+            } else {
+                used_svc.insert(s.name.clone());
+            }
+            keep_svcs.push(s);
+        }
+
+        let mut keep_svc_groups = Vec::with_capacity(other.service_groups.len());
+        for mut g in other.service_groups {
+            if !svc_renames.is_empty() {
+                rewrite_refs(&mut g.members, &svc_renames);
+            }
+            if let Some(em) = existing_svc_groups.get(&g.name) {
+                if em == &g.members {
+                    continue;
+                }
+            }
+            if used_svc.contains(&g.name) {
+                let old = g.name.clone();
+                let base = Self::sanitize_name_max(&old, 63);
+                let unique = alloc_unique(&base, &mut used_svc, 63);
+                self.warnings.push(format!(
+                    "merge: renamed colliding service-group '{}' -> '{}'",
+                    old, unique
+                ));
+                svc_renames.insert(old, unique.clone());
+                g.name = unique;
+            } else {
+                used_svc.insert(g.name.clone());
+            }
+            keep_svc_groups.push(g);
+        }
+        if !svc_renames.is_empty() {
+            for g in &mut keep_svc_groups {
+                rewrite_refs(&mut g.members, &svc_renames);
+            }
+        }
+
+        let mut used_rules: HashSet<String> =
+            self.security_rules.iter().map(|r| r.name.clone()).collect();
+        for r in &mut other.security_rules {
+            if !addr_renames.is_empty() {
+                rewrite_refs(&mut r.source, &addr_renames);
+                rewrite_refs(&mut r.destination, &addr_renames);
+            }
+            if !svc_renames.is_empty() {
+                rewrite_refs(&mut r.service, &svc_renames);
+            }
+            if used_rules.contains(&r.name) {
+                let base = Self::sanitize_name_max(&r.name, 63);
+                r.name = alloc_unique(&base, &mut used_rules, 63);
+            } else {
+                used_rules.insert(r.name.clone());
+            }
+        }
+
+        let mut used_nat: HashSet<String> =
+            self.nat_rules.iter().map(|n| n.name.clone()).collect();
+        for n in &mut other.nat_rules {
+            if !addr_renames.is_empty() {
+                rewrite_refs(&mut n.source, &addr_renames);
+                rewrite_refs(&mut n.destination, &addr_renames);
+                if let Some(ref mut ts) = n.translated_source {
+                    if let Some(mapped) = addr_renames.get(ts) {
+                        *ts = mapped.clone();
+                    }
+                }
+                if let Some(ref mut td) = n.translated_destination {
+                    if let Some(mapped) = addr_renames.get(td) {
+                        *td = mapped.clone();
+                    }
+                }
+            }
+            if !svc_renames.is_empty() {
+                rewrite_refs(&mut n.service, &svc_renames);
+            }
+            if used_nat.contains(&n.name) {
+                let base = Self::sanitize_name_max(&n.name, 63);
+                n.name = alloc_unique(&base, &mut used_nat, 63);
+            } else {
+                used_nat.insert(n.name.clone());
+            }
+        }
+
+        let mut used_ike: HashSet<String> =
+            self.ike_gateways.iter().map(|g| g.name.clone()).collect();
+        let mut ike_renames: HashMap<String, String> = HashMap::new();
+        for g in &mut other.ike_gateways {
+            if used_ike.contains(&g.name) {
+                let old = g.name.clone();
+                let base = Self::sanitize_name_max(&old, 63);
+                let unique = alloc_unique(&base, &mut used_ike, 63);
+                ike_renames.insert(old, unique.clone());
+                g.name = unique;
+            } else {
+                used_ike.insert(g.name.clone());
+            }
+        }
+        let mut used_tun: HashSet<String> =
+            self.ipsec_tunnels.iter().map(|t| t.name.clone()).collect();
+        for t in &mut other.ipsec_tunnels {
+            if let Some(mapped) = ike_renames.get(&t.ike_gateway) {
+                t.ike_gateway = mapped.clone();
+            }
+            if used_tun.contains(&t.name) {
+                let base = Self::sanitize_name_max(&t.name, 63);
+                t.name = alloc_unique(&base, &mut used_tun, 63);
+            } else {
+                used_tun.insert(t.name.clone());
+            }
+        }
+
+        let existing_zones: HashMap<String, usize> = self
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(i, z)| (z.name.clone(), i))
+            .collect();
+        for z in other.zones {
+            if let Some(&idx) = existing_zones.get(&z.name) {
+                for iface in z.interfaces {
+                    if !self.zones[idx].interfaces.contains(&iface) {
+                        self.zones[idx].interfaces.push(iface);
+                    }
+                }
+            } else {
+                self.zones.push(z);
+            }
+        }
+
+        let existing_ifaces: HashSet<(String, Option<String>)> = self
+            .interfaces
+            .iter()
+            .map(|i| (i.name.clone(), i.ip.clone()))
+            .collect();
+        for i in other.interfaces {
+            if !existing_ifaces.contains(&(i.name.clone(), i.ip.clone())) {
+                self.interfaces.push(i);
+            }
+        }
+
+        let existing_routes: HashSet<(String, Option<String>, Option<String>)> = self
+            .static_routes
+            .iter()
+            .map(|r| (r.destination.clone(), r.gateway.clone(), r.interface.clone()))
+            .collect();
+        for r in other.static_routes {
+            if !existing_routes.contains(&(
+                r.destination.clone(),
+                r.gateway.clone(),
+                r.interface.clone(),
+            )) {
+                self.static_routes.push(r);
+            }
+        }
+
+        let existing_scheds: HashSet<String> =
+            self.schedules.iter().map(|s| s.name.clone()).collect();
+        for s in other.schedules {
+            if !existing_scheds.contains(&s.name) {
+                self.schedules.push(s);
+            }
+        }
+
+        let existing_profiles: HashSet<String> =
+            self.profile_groups.iter().map(|p| p.name.clone()).collect();
+        for p in other.profile_groups {
+            if !existing_profiles.contains(&p.name) {
+                self.profile_groups.push(p);
+            }
+        }
+
+        self.addresses.extend(keep_addrs);
+        self.address_groups.extend(keep_addr_groups);
+        self.services.extend(keep_svcs);
+        self.service_groups.extend(keep_svc_groups);
         self.security_rules.extend(other.security_rules);
         self.nat_rules.extend(other.nat_rules);
         self.ike_gateways.extend(other.ike_gateways);
         self.ipsec_tunnels.extend(other.ipsec_tunnels);
-        self.profile_groups.extend(other.profile_groups);
-        self.interfaces.extend(other.interfaces);
-        self.zones.extend(other.zones);
-        self.static_routes.extend(other.static_routes);
-        self.schedules.extend(other.schedules);
         self.warnings.extend(other.warnings);
         if self.source_name.is_none() {
             self.source_name = other.source_name;

@@ -5,8 +5,8 @@ use anyhow::Result;
 use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{
     AddressGroup, AddressObject, AddressValue, IkeGateway, IpsecTunnel, NatRule, NatType,
-    PolicyDocument, RuleAction, SecurityRule, SecurityZone, ServiceGroup, ServiceObject,
-    ServiceValue, StaticRoute, Vendor,
+    NetworkInterface, PolicyDocument, RuleAction, SecurityRule, SecurityZone, ServiceGroup,
+    ServiceObject, ServiceValue, StaticRoute, Vendor,
 };
 
 pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
@@ -57,6 +57,51 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                     gateway: gw,
                     interface: None,
                     distance: None,
+                    description: None,
+                });
+            }
+            continue;
+        }
+
+        // interfaces <IF> unit <U> family inet address <CIDR>
+        if toks[0] == "interfaces" && toks.len() >= 3 {
+            let base_if = PolicyDocument::sanitize_name(&unquote(&toks[1]));
+            let mut ifname = base_if.clone();
+            let mut ip_cidr = None;
+            let mut vlan_id = None;
+            if toks.get(2).map(|s| s.as_str()) == Some("unit") {
+                if let Some(unit) = toks.get(3) {
+                    let u = unquote(unit);
+                    if u != "0" {
+                        ifname = PolicyDocument::sanitize_name(&format!("{}.{}", base_if, u));
+                    }
+                    if let Some(pos) = toks.iter().position(|t| t == "vlan-id") {
+                        vlan_id = toks.get(pos + 1).and_then(|v| v.parse::<u16>().ok());
+                    }
+                    if let Some(pos) = toks.iter().position(|t| t == "address") {
+                        if let Some(addr) = toks.get(pos + 1) {
+                            ip_cidr = Some(normalize_cidr(&unquote(addr), None));
+                        }
+                    }
+                }
+            } else if toks.get(2).map(|s| s.as_str()) == Some("vlan-id") {
+                vlan_id = toks.get(3).and_then(|v| v.parse::<u16>().ok());
+            }
+            if let Some(existing) = doc.interfaces.iter_mut().find(|i| i.name == ifname) {
+                if ip_cidr.is_some() {
+                    existing.ip = ip_cidr;
+                }
+                if vlan_id.is_some() {
+                    existing.vlan_id = vlan_id;
+                }
+            } else if ip_cidr.is_some() || vlan_id.is_some() || toks.get(2).map(|s| s.as_str()) == Some("unit") {
+                doc.interfaces.push(NetworkInterface {
+                    name: ifname,
+                    ip: ip_cidr,
+                    vlan_id,
+                    parent: None,
+                    zone: None,
+                    role: None,
                     description: None,
                 });
             }
@@ -216,15 +261,32 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
             continue;
         }
 
-        // security policies from-zone A to-zone B policy NAME ...
+        // security policies (from-zone A to-zone B | global) policy NAME ...
         if toks[0] == "security" && toks.get(1).map(|s| s.as_str()) == Some("policies") {
-            if toks.len() < 8 || toks[2] != "from-zone" || toks[4] != "to-zone" || toks[6] != "policy"
+            let (from, to, pname, tail_idx) = if toks.get(2).map(|s| s.as_str()) == Some("global")
+                && toks.get(3).map(|s| s.as_str()) == Some("policy")
+                && toks.len() >= 5
             {
+                (
+                    "any".to_string(),
+                    "any".to_string(),
+                    PolicyDocument::sanitize_name(&unquote(&toks[4])),
+                    5usize,
+                )
+            } else if toks.len() >= 8
+                && toks[2] == "from-zone"
+                && toks[4] == "to-zone"
+                && toks[6] == "policy"
+            {
+                (
+                    PolicyDocument::sanitize_name(&unquote(&toks[3])),
+                    PolicyDocument::sanitize_name(&unquote(&toks[5])),
+                    PolicyDocument::sanitize_name(&unquote(&toks[7])),
+                    8usize,
+                )
+            } else {
                 continue;
-            }
-            let from = PolicyDocument::sanitize_name(&unquote(&toks[3]));
-            let to = PolicyDocument::sanitize_name(&unquote(&toks[5]));
-            let pname = PolicyDocument::sanitize_name(&unquote(&toks[7]));
+            };
             if !doc.security_rules.iter().any(|r| r.name == pname) {
                 doc.security_rules.push(SecurityRule {
                     name: pname.clone(),
@@ -240,10 +302,10 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                 .iter_mut()
                 .find(|r| r.name == pname)
                 .expect("rule just ensured");
-            if toks.get(8).map(|s| s.as_str()) == Some("match") {
-                match toks.get(9).map(|s| s.as_str()) {
+            if toks.get(tail_idx).map(|s| s.as_str()) == Some("match") {
+                match toks.get(tail_idx + 1).map(|s| s.as_str()) {
                     Some("source-address") => {
-                        for tok in &toks[10..] {
+                        for tok in &toks[tail_idx + 2..] {
                             let v = normalize(tok);
                             if r.source == ["any".to_string()] {
                                 r.source = vec![v];
@@ -253,7 +315,7 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                         }
                     }
                     Some("destination-address") => {
-                        for tok in &toks[10..] {
+                        for tok in &toks[tail_idx + 2..] {
                             let v = normalize(tok);
                             if r.destination == ["any".to_string()] {
                                 r.destination = vec![v];
@@ -263,7 +325,7 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                         }
                     }
                     Some("application") => {
-                        for tok in &toks[10..] {
+                        for tok in &toks[tail_idx + 2..] {
                             let v = normalize(tok);
                             if r.service == ["any".to_string()] {
                                 r.service = vec![v];
@@ -274,8 +336,8 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                     }
                     _ => {}
                 }
-            } else if toks.get(8).map(|s| s.as_str()) == Some("then") {
-                match toks.get(9).map(|s| s.as_str()) {
+            } else if toks.get(tail_idx).map(|s| s.as_str()) == Some("then") {
+                match toks.get(tail_idx + 1).map(|s| s.as_str()) {
                     Some("permit") => r.action = RuleAction::Allow,
                     Some("deny") => r.action = RuleAction::Deny,
                     Some("reject") => r.action = RuleAction::ResetBoth,
@@ -354,7 +416,10 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                     } else if sub == Some("then") {
                         match toks.get(8).map(|s| s.as_str()) {
                             Some("source-nat") => {
-                                if toks.get(9).map(|s| s.as_str()) == Some("interface") {
+                                if toks.get(9).map(|s| s.as_str()) == Some("off") {
+                                    n.disabled = true;
+                                    n.description = Some("junos no-nat exemption".into());
+                                } else if toks.get(9).map(|s| s.as_str()) == Some("interface") {
                                     n.source_translation_interface = Some(
                                         n.to_zones
                                             .first()
@@ -369,14 +434,20 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                                 }
                             }
                             Some("destination-nat") => {
-                                if toks.get(9).map(|s| s.as_str()) == Some("pool") {
+                                if toks.get(9).map(|s| s.as_str()) == Some("off") {
+                                    n.disabled = true;
+                                    n.description = Some("junos no-nat exemption".into());
+                                } else if toks.get(9).map(|s| s.as_str()) == Some("pool") {
                                     if let Some(p) = toks.get(10) {
                                         n.translated_destination = Some(normalize(p));
                                     }
                                 }
                             }
                             Some("static-nat") => {
-                                if toks.get(9).map(|s| s.as_str()) == Some("prefix") {
+                                if toks.get(9).map(|s| s.as_str()) == Some("off") {
+                                    n.disabled = true;
+                                    n.description = Some("junos no-nat exemption".into());
+                                } else if toks.get(9).map(|s| s.as_str()) == Some("prefix") {
                                     if let Some(p) = toks.get(10) {
                                         let p_norm = normalize_cidr(&unquote(p), None);
                                         let obj_name = PolicyDocument::sanitize_name(&format!(
@@ -391,6 +462,10 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
                                             });
                                         }
                                         n.translated_destination = Some(obj_name);
+                                    }
+                                } else if toks.get(9).map(|s| s.as_str()) == Some("prefix-name") {
+                                    if let Some(p) = toks.get(10) {
+                                        n.translated_destination = Some(normalize(p));
                                     }
                                 }
                             }
@@ -453,6 +528,8 @@ pub fn parse_junos(text: &str) -> Result<PolicyDocument> {
         }
     }
 
+    crate::builtins::materialize_builtin_services(&mut doc);
+    doc.normalize_names(63);
     Ok(doc)
 }
 

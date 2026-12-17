@@ -1,5 +1,6 @@
 //! Vendor config parsers -> [`interstellar_ir::PolicyDocument`].
 
+mod builtins;
 mod checkpoint;
 mod cisco;
 mod fortinet;
@@ -11,11 +12,13 @@ use anyhow::{bail, Context, Result};
 use interstellar_ir::{PolicyDocument, Vendor};
 use std::path::Path;
 
+pub use builtins::materialize_builtin_services;
 pub use checkpoint::parse_checkpoint;
 pub use cisco::parse_cisco;
 pub use fortinet::parse_fortinet;
 pub use junos::parse_junos;
 pub use panos::parse_panos;
+pub use util::decode_config_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedVendor {
@@ -98,19 +101,20 @@ pub fn detect_vendor(text: &str) -> DetectedVendor {
 }
 
 pub fn parse_text(text: &str, vendor: Option<DetectedVendor>) -> Result<PolicyDocument> {
-    let vendor = vendor.unwrap_or_else(|| detect_vendor(text));
+    let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let vendor = vendor.unwrap_or_else(|| detect_vendor(clean));
     match vendor {
-        DetectedVendor::Fortinet => parse_fortinet(text),
-        DetectedVendor::Cisco => parse_cisco(text),
-        DetectedVendor::Checkpoint => parse_checkpoint(text),
-        DetectedVendor::Panos => parse_panos(text),
-        DetectedVendor::Juniper => parse_junos(text),
+        DetectedVendor::Fortinet => parse_fortinet(clean),
+        DetectedVendor::Cisco => parse_cisco(clean),
+        DetectedVendor::Checkpoint => parse_checkpoint(clean),
+        DetectedVendor::Panos => parse_panos(clean),
+        DetectedVendor::Juniper => parse_junos(clean),
     }
 }
 
 pub fn parse_file(path: &Path, vendor: Option<DetectedVendor>) -> Result<PolicyDocument> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let text = decode_config_bytes(&bytes);
     let mut doc = parse_text(&text, vendor)?;
     if doc.source_name.is_none() {
         doc.source_name = path

@@ -172,7 +172,12 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
     }
 
     for n in &doc.nat_rules {
-        if n.translated_source.is_none()
+        let is_no_nat_exemption = n.disabled
+            && n.description
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("no-nat"));
+        if !is_no_nat_exemption
+            && n.translated_source.is_none()
             && n.translated_destination.is_none()
             && n.source_translation_interface.is_none()
         {
@@ -185,14 +190,24 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
         }
     }
 
-    if doc.security_rules.is_empty()
-        && doc.addresses.is_empty()
+    if doc.addresses.is_empty()
+        && doc.address_groups.is_empty()
+        && doc.services.is_empty()
+        && doc.service_groups.is_empty()
+        && doc.security_rules.is_empty()
         && doc.nat_rules.is_empty()
+        && doc.ike_gateways.is_empty()
+        && doc.ipsec_tunnels.is_empty()
+        && doc.profile_groups.is_empty()
+        && doc.interfaces.is_empty()
+        && doc.zones.is_empty()
+        && doc.static_routes.is_empty()
+        && doc.schedules.is_empty()
     {
         issues.push(ValidationIssue {
             severity: Severity::Error,
             code: "EMPTY_DOCUMENT".into(),
-            message: "parsed document contains no addresses, rules, or NAT".into(),
+            message: "parsed document contains no firewall objects, routes, zones, or rules".into(),
             object: None,
         });
     }
