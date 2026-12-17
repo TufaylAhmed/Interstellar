@@ -612,7 +612,11 @@ fn resolve_static_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join("interstellar-ui");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("index.html"), DEFAULT_UI)?;
+    std::fs::write(dir.join("app.js"), DEFAULT_APP_JS)?;
+    std::fs::write(dir.join("styles.css"), DEFAULT_STYLES_CSS)?;
     Ok(dir)
 }
 
 const DEFAULT_UI: &str = include_str!("../../../web/static/index.html");
+const DEFAULT_APP_JS: &str = include_str!("../../../web/static/app.js");
+const DEFAULT_STYLES_CSS: &str = include_str!("../../../web/static/styles.css");

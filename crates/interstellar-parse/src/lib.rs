@@ -1,4 +1,4 @@
-//! Vendor config parsers → [`interstellar_ir::PolicyDocument`].
+//! Vendor config parsers -> [`interstellar_ir::PolicyDocument`].
 
 mod checkpoint;
 mod cisco;
@@ -39,11 +39,21 @@ impl From<DetectedVendor> for Vendor {
 }
 
 pub fn detect_vendor(text: &str) -> DetectedVendor {
-    let head = text.chars().take(4000).collect::<String>();
+    let head = text.chars().take(6000).collect::<String>();
     let lower = head.to_ascii_lowercase();
 
     if lower.contains("<config")
-        && (lower.contains("urldb") || lower.contains("<devices>") || lower.contains("<shared>"))
+        && (lower.contains("urldb")
+            || lower.contains("<devices>")
+            || lower.contains("<shared>")
+            || lower.contains("<device-group>"))
+    {
+        return DetectedVendor::Panos;
+    }
+    if lower.contains("set device-group")
+        || lower.contains("set shared address")
+        || lower.contains("set rulebase security")
+        || lower.contains("set vsys ")
     {
         return DetectedVendor::Panos;
     }
@@ -67,10 +77,13 @@ pub fn detect_vendor(text: &str) -> DetectedVendor {
         || lower.contains("applications application")
         || (lower.contains("set system host-name") && lower.contains("security"))
         || lower.contains("junos")
+        || (lower.contains("security {") && lower.contains("policies {"))
     {
         return DetectedVendor::Juniper;
     }
-    if lower.trim_start().starts_with('{')
+    let trimmed = lower.trim_start();
+    if trimmed.starts_with('{')
+        || trimmed.starts_with('[')
         || lower.contains("\"uid\"")
         || lower.contains("checkpoint")
         || lower.contains("set access-rule")

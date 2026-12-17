@@ -1,5 +1,6 @@
+use interstellar_ir::net::is_valid_ip_netmask;
 use interstellar_ir::{
-    PolicyDocument, Severity, ValidationIssue, ValidationReport,
+    AddressValue, PolicyDocument, Severity, ValidationIssue, ValidationReport,
 };
 use std::collections::BTreeSet;
 
@@ -9,6 +10,14 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
     let mut svc_names: BTreeSet<&str> = BTreeSet::new();
 
     for a in &doc.addresses {
+        if a.name.len() > 63 {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                code: "NAME_TOO_LONG".into(),
+                message: format!("address '{}' exceeds PAN-OS 63-char limit ({})", a.name, a.name.len()),
+                object: Some(a.name.clone()),
+            });
+        }
         if !addr_names.insert(a.name.as_str()) {
             issues.push(ValidationIssue {
                 severity: Severity::Error,
@@ -17,8 +26,49 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
                 object: Some(a.name.clone()),
             });
         }
+        match &a.value {
+            AddressValue::IpNetmask { value } if !is_valid_ip_netmask(value) => {
+                issues.push(ValidationIssue {
+                    severity: Severity::Error,
+                    code: "INVALID_CIDR".into(),
+                    message: format!("address '{}' has invalid CIDR/netmask '{}'", a.name, value),
+                    object: Some(a.name.clone()),
+                });
+            }
+            AddressValue::Fqdn { value } if value.contains('*') => {
+                issues.push(ValidationIssue {
+                    severity: Severity::Warning,
+                    code: "WILDCARD_FQDN".into(),
+                    message: format!(
+                        "address '{}' uses wildcard FQDN '{}' (PAN-OS requires URL category or EDL)",
+                        a.name, value
+                    ),
+                    object: Some(a.name.clone()),
+                });
+            }
+            AddressValue::Mac { .. } | AddressValue::Dynamic { .. } => {
+                issues.push(ValidationIssue {
+                    severity: Severity::Warning,
+                    code: "NON_IP_ADDRESS".into(),
+                    message: format!(
+                        "address '{}' is MAC/dynamic and requires manual mapping on target firewall",
+                        a.name
+                    ),
+                    object: Some(a.name.clone()),
+                });
+            }
+            _ => {}
+        }
     }
     for g in &doc.address_groups {
+        if g.name.len() > 63 {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                code: "NAME_TOO_LONG".into(),
+                message: format!("address-group '{}' exceeds PAN-OS 63-char limit", g.name),
+                object: Some(g.name.clone()),
+            });
+        }
         if !addr_names.insert(g.name.as_str()) {
             issues.push(ValidationIssue {
                 severity: Severity::Error,
@@ -43,6 +93,14 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
     }
 
     for s in &doc.services {
+        if s.name.len() > 63 {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                code: "NAME_TOO_LONG".into(),
+                message: format!("service '{}' exceeds PAN-OS 63-char limit", s.name),
+                object: Some(s.name.clone()),
+            });
+        }
         if !svc_names.insert(s.name.as_str()) {
             issues.push(ValidationIssue {
                 severity: Severity::Error,
@@ -53,11 +111,26 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
         }
     }
     for g in &doc.service_groups {
-        svc_names.insert(g.name.as_str());
+        if !svc_names.insert(g.name.as_str()) {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                code: "DUP_SERVICE_GROUP".into(),
+                message: format!("service group name collides: '{}'", g.name),
+                object: Some(g.name.clone()),
+            });
+        }
     }
 
     let mut rule_names = BTreeSet::new();
     for r in &doc.security_rules {
+        if r.name.len() > 63 {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                code: "NAME_TOO_LONG".into(),
+                message: format!("security rule '{}' exceeds PAN-OS 63-char limit", r.name),
+                object: Some(r.name.clone()),
+            });
+        }
         if !rule_names.insert(r.name.as_str()) {
             issues.push(ValidationIssue {
                 severity: Severity::Error,
@@ -99,7 +172,10 @@ pub fn validate_document(doc: &PolicyDocument) -> ValidationReport {
     }
 
     for n in &doc.nat_rules {
-        if n.translated_source.is_none() && n.translated_destination.is_none() {
+        if n.translated_source.is_none()
+            && n.translated_destination.is_none()
+            && n.source_translation_interface.is_none()
+        {
             issues.push(ValidationIssue {
                 severity: Severity::Warning,
                 code: "NAT_NO_TRANSLATION".into(),

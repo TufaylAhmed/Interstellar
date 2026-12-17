@@ -1,12 +1,16 @@
-//! Check Point parser — JSON management export and simple `set` style text.
+//! Check Point parser — R80+/R81 JSON Management API exports (including paginated arrays
+//! with `objects-dictionary` UID resolution and `access-section`) and Gaia clish `set`/`add` text.
 
 use crate::util::{tokenize, unquote};
 use anyhow::{Context, Result};
+use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{
-    AddressGroup, AddressObject, AddressValue, NatRule, NatType, PolicyDocument, RuleAction,
-    SecurityRule, ServiceGroup, ServiceObject, ServiceValue, Vendor,
+    AddressGroup, AddressObject, AddressValue, NatRule, NatType, NetworkInterface, PolicyDocument,
+    RuleAction, SecurityRule, SecurityZone, ServiceGroup, ServiceObject, ServiceValue, StaticRoute,
+    Vendor,
 };
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 pub fn parse_checkpoint(text: &str) -> Result<PolicyDocument> {
     let trimmed = text.trim_start();
@@ -20,35 +24,79 @@ pub fn parse_checkpoint(text: &str) -> Result<PolicyDocument> {
 fn parse_checkpoint_json(text: &str) -> Result<PolicyDocument> {
     let mut doc = PolicyDocument::new(Vendor::Checkpoint);
     let v: Value = serde_json::from_str(text).context("checkpoint JSON")?;
-    ingest_json_value(&mut doc, &v);
+    let mut uid_map: HashMap<String, String> = HashMap::new();
+    collect_uid_map(&v, &mut uid_map);
+
+    let mut seen_uids: HashSet<String> = HashSet::new();
+    ingest_json_value(&mut doc, &v, &mut seen_uids, &uid_map);
+    doc.normalize_names(63);
     Ok(doc)
 }
 
-fn ingest_json_value(doc: &mut PolicyDocument, v: &Value) {
+fn collect_uid_map(v: &Value, uid_map: &mut HashMap<String, String>) {
     match v {
-        Value::Array(items) => {
-            for item in items {
-                ingest_json_value(doc, item);
+        Value::Array(arr) => {
+            for item in arr {
+                collect_uid_map(item, uid_map);
             }
         }
         Value::Object(map) => {
-            // show-objects / show-access-rulebase style
+            if let (Some(uid), Some(name)) = (
+                map.get("uid").and_then(|x| x.as_str()),
+                map.get("name").and_then(|x| x.as_str()),
+            ) {
+                let t = map
+                    .get("type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let resolved = if t == "cpmianyobject" || name.eq_ignore_ascii_case("any") {
+                    "any".to_string()
+                } else {
+                    name.to_string()
+                };
+                uid_map.insert(uid.to_string(), resolved);
+            }
+            for child in map.values() {
+                if child.is_array() || child.is_object() {
+                    collect_uid_map(child, uid_map);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ingest_json_value(
+    doc: &mut PolicyDocument,
+    v: &Value,
+    seen_uids: &mut HashSet<String>,
+    uid_map: &HashMap<String, String>,
+) {
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                ingest_json_value(doc, item, seen_uids, uid_map);
+            }
+        }
+        Value::Object(map) => {
             if let Some(objects) = map.get("objects").and_then(|x| x.as_array()) {
                 for o in objects {
-                    ingest_object(doc, o);
+                    ingest_object(doc, o, seen_uids, uid_map);
+                }
+            }
+            if let Some(dict) = map.get("objects-dictionary").and_then(|x| x.as_array()) {
+                for o in dict {
+                    ingest_object(doc, o, seen_uids, uid_map);
                 }
             }
             if let Some(rulebase) = map.get("rulebase").and_then(|x| x.as_array()) {
-                for (i, r) in rulebase.iter().enumerate() {
-                    ingest_rule(doc, r, i + 1);
-                }
+                ingest_rulebase_array(doc, rulebase, seen_uids, uid_map);
             }
             if let Some(rules) = map.get("rules").and_then(|x| x.as_array()) {
-                for (i, r) in rules.iter().enumerate() {
-                    ingest_rule(doc, r, i + 1);
-                }
+                ingest_rulebase_array(doc, rules, seen_uids, uid_map);
             }
-            // single object
+
             if map.contains_key("type") || map.contains_key("uid") {
                 let t = map
                     .get("type")
@@ -56,22 +104,53 @@ fn ingest_json_value(doc: &mut PolicyDocument, v: &Value) {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if t.contains("access-rule") || t == "rule" {
-                    ingest_rule(doc, v, doc.security_rules.len() + 1);
+                    ingest_rule(doc, v, doc.security_rules.len() + 1, uid_map);
+                } else if t.contains("nat-rule") {
+                    ingest_nat_rule(doc, v, doc.nat_rules.len() + 1, uid_map);
                 } else if !t.is_empty() {
-                    ingest_object(doc, v);
+                    ingest_object(doc, v, seen_uids, uid_map);
                 }
             }
-            // nested packages
+
             for (k, child) in map {
-                if matches!(k.as_str(), "objects" | "rulebase" | "rules") {
+                if matches!(
+                    k.as_str(),
+                    "objects" | "objects-dictionary" | "rulebase" | "rules"
+                ) {
                     continue;
                 }
                 if child.is_array() || child.is_object() {
-                    ingest_json_value(doc, child);
+                    ingest_json_value(doc, child, seen_uids, uid_map);
                 }
             }
         }
         _ => {}
+    }
+}
+
+fn ingest_rulebase_array(
+    doc: &mut PolicyDocument,
+    items: &[Value],
+    seen_uids: &mut HashSet<String>,
+    uid_map: &HashMap<String, String>,
+) {
+    for item in items {
+        let t = item
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if t.contains("section") {
+            if let Some(sub) = item.get("rulebase").and_then(|x| x.as_array()) {
+                ingest_rulebase_array(doc, sub, seen_uids, uid_map);
+            }
+            continue;
+        }
+        if t.contains("nat-rule") {
+            ingest_nat_rule(doc, item, doc.nat_rules.len() + 1, uid_map);
+        } else {
+            ingest_rule(doc, item, doc.security_rules.len() + 1, uid_map);
+        }
     }
 }
 
@@ -83,25 +162,45 @@ fn name_of(v: &Value) -> String {
         .unwrap_or_else(|| "unnamed".into())
 }
 
-fn members_of(v: &Value, key: &str) -> Vec<String> {
+fn resolve_uid_or_name(raw: &str, uid_map: &HashMap<String, String>) -> String {
+    let resolved = uid_map.get(raw).map(|s| s.as_str()).unwrap_or(raw);
+    normalize_any(resolved)
+}
+
+fn members_of(v: &Value, key: &str, uid_map: &HashMap<String, String>) -> Vec<String> {
     v.get(key)
         .map(|x| match x {
             Value::Array(arr) => arr
                 .iter()
-                .filter_map(|m| {
-                    if let Some(s) = m.as_str() {
-                        Some(normalize_any(s))
-                    } else {
-                        m.get("name")
-                            .and_then(|n| n.as_str())
-                            .map(normalize_any)
-                    }
-                })
+                .filter_map(|m| extract_member_name(m, uid_map))
                 .collect(),
-            Value::String(s) => vec![normalize_any(s)],
+            Value::Object(_) => extract_member_name(x, uid_map).into_iter().collect(),
+            Value::String(s) => vec![resolve_uid_or_name(s, uid_map)],
             _ => vec![],
         })
         .unwrap_or_default()
+}
+
+fn extract_member_name(m: &Value, uid_map: &HashMap<String, String>) -> Option<String> {
+    if let Some(s) = m.as_str() {
+        Some(resolve_uid_or_name(s, uid_map))
+    } else if let Some(n) = m.get("name").and_then(|n| n.as_str()) {
+        Some(normalize_any(n))
+    } else {
+        m.get("uid")
+            .and_then(|u| u.as_str())
+            .map(|u| resolve_uid_or_name(u, uid_map))
+    }
+}
+
+fn nat_translation_member(
+    v: &Value,
+    key: &str,
+    uid_map: &HashMap<String, String>,
+) -> Option<String> {
+    members_of(v, key, uid_map)
+        .into_iter()
+        .find(|s| !s.eq_ignore_ascii_case("Original") && !s.eq_ignore_ascii_case("any"))
 }
 
 fn normalize_any(s: &str) -> String {
@@ -112,7 +211,17 @@ fn normalize_any(s: &str) -> String {
     }
 }
 
-fn ingest_object(doc: &mut PolicyDocument, v: &Value) {
+fn ingest_object(
+    doc: &mut PolicyDocument,
+    v: &Value,
+    seen_uids: &mut HashSet<String>,
+    uid_map: &HashMap<String, String>,
+) {
+    if let Some(uid) = v.get("uid").and_then(|x| x.as_str()) {
+        if !seen_uids.insert(uid.to_string()) {
+            return;
+        }
+    }
     let t = v
         .get("type")
         .and_then(|x| x.as_str())
@@ -120,7 +229,7 @@ fn ingest_object(doc: &mut PolicyDocument, v: &Value) {
         .to_ascii_lowercase();
     let name = name_of(v);
 
-    if t.contains("host") || t == "host" {
+    if t == "host" || (t.contains("host") && !t.contains("group")) {
         let ip = v
             .get("ipv4-address")
             .or_else(|| v.get("ip-address"))
@@ -129,10 +238,11 @@ fn ingest_object(doc: &mut PolicyDocument, v: &Value) {
         doc.addresses.push(AddressObject {
             name,
             value: AddressValue::IpNetmask {
-                value: format!("{ip}/32"),
+                value: normalize_cidr(ip, None),
             },
             description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
             tags: vec![],
+            associated_interface: None,
         });
     } else if t.contains("network") && !t.contains("group") {
         let ip = v
@@ -140,28 +250,20 @@ fn ingest_object(doc: &mut PolicyDocument, v: &Value) {
             .or_else(|| v.get("subnet"))
             .and_then(|x| x.as_str())
             .unwrap_or("0.0.0.0");
-        let mask = v
+        let cidr = match v
             .get("mask-length4")
             .or_else(|| v.get("subnet-mask"))
-            .map(|x| {
-                if let Some(n) = x.as_u64() {
-                    format!("{ip}/{n}")
-                } else if let Some(s) = x.as_str() {
-                    if s.contains('.') {
-                        format!("{ip}/{s}")
-                    } else {
-                        format!("{ip}/{s}")
-                    }
-                } else {
-                    format!("{ip}/24")
-                }
-            })
-            .unwrap_or_else(|| format!("{ip}/24"));
+        {
+            Some(Value::Number(n)) => normalize_cidr(ip, Some(&n.to_string())),
+            Some(Value::String(s)) => normalize_cidr(ip, Some(s)),
+            _ => normalize_cidr(ip, Some("24")),
+        };
         doc.addresses.push(AddressObject {
             name,
-            value: AddressValue::IpNetmask { value: mask },
-            description: None,
+            value: AddressValue::IpNetmask { value: cidr },
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
             tags: vec![],
+            associated_interface: None,
         });
     } else if t.contains("address-range") || t.contains("range") {
         let from = v
@@ -178,62 +280,144 @@ fn ingest_object(doc: &mut PolicyDocument, v: &Value) {
                 from: from.into(),
                 to: to.into(),
             },
-            description: None,
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
             tags: vec![],
+            associated_interface: None,
+        });
+    } else if t == "security-zone" {
+        doc.zones.push(SecurityZone {
+            name,
+            interfaces: vec![],
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
         });
     } else if t.contains("group") && (t.contains("network") || t.contains("address") || t == "group")
     {
         doc.address_groups.push(AddressGroup {
             name,
-            members: members_of(v, "members"),
-            description: None,
+            members: members_of(v, "members", uid_map),
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
         });
     } else if t.contains("service-tcp") || t == "service-tcp" {
-        let port = v
-            .get("port")
-            .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_u64().map(|n| n.to_string())))
-            .unwrap_or_else(|| "any".into());
+        let port = json_port(v, "port");
+        let source_port = v
+            .get("source-port")
+            .and_then(|x| x.as_str().map(str::to_string));
         doc.services.push(ServiceObject {
             name,
-            value: ServiceValue::Tcp { port },
-            description: None,
+            value: ServiceValue::Tcp { port, source_port },
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
         });
     } else if t.contains("service-udp") {
-        let port = v
-            .get("port")
-            .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_u64().map(|n| n.to_string())))
-            .unwrap_or_else(|| "any".into());
+        let port = json_port(v, "port");
+        let source_port = v
+            .get("source-port")
+            .and_then(|x| x.as_str().map(str::to_string));
         doc.services.push(ServiceObject {
             name,
-            value: ServiceValue::Udp { port },
-            description: None,
+            value: ServiceValue::Udp { port, source_port },
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
+        });
+    } else if t.contains("service-icmp") {
+        let icmp_type = v
+            .get("icmp-type")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u8::try_from(n).ok());
+        let icmp_code = v
+            .get("icmp-code")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u8::try_from(n).ok());
+        doc.services.push(ServiceObject {
+            name,
+            value: ServiceValue::Icmp {
+                icmp_type,
+                icmp_code,
+            },
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
         });
     } else if t.contains("service-group") {
         doc.service_groups.push(ServiceGroup {
             name,
-            members: members_of(v, "members"),
-            description: None,
+            members: members_of(v, "members", uid_map),
+            description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
         });
     } else if t.contains("nat-rule") {
-        let i = doc.nat_rules.len() + 1;
-        doc.nat_rules.push(NatRule {
-            name: format!("cp_nat_{i}"),
-            nat_type: NatType::Source,
-            from_zones: vec!["any".into()],
-            to_zones: vec!["any".into()],
-            source: members_of(v, "original-source"),
-            destination: members_of(v, "original-destination"),
-            service: members_of(v, "original-service"),
-            translated_source: members_of(v, "translated-source").into_iter().next(),
-            translated_destination: members_of(v, "translated-destination").into_iter().next(),
-            translated_service: members_of(v, "translated-service").into_iter().next(),
-            disabled: v.get("enabled").and_then(|x| x.as_bool()) == Some(false),
-            description: None,
-        });
+        ingest_nat_rule(doc, v, doc.nat_rules.len() + 1, uid_map);
     }
 }
 
-fn ingest_rule(doc: &mut PolicyDocument, v: &Value, idx: usize) {
+fn json_port(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| x.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| "any".into())
+}
+
+fn ingest_nat_rule(
+    doc: &mut PolicyDocument,
+    v: &Value,
+    idx: usize,
+    uid_map: &HashMap<String, String>,
+) {
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PolicyDocument::sanitize_name)
+        .unwrap_or_else(|| format!("cp_nat_{idx}"));
+    let method = v
+        .get("method")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut source = members_of(v, "original-source", uid_map);
+    let mut destination = members_of(v, "original-destination", uid_map);
+    let mut service = members_of(v, "original-service", uid_map);
+    if source.is_empty() {
+        source = vec!["any".into()];
+    }
+    if destination.is_empty() {
+        destination = vec!["any".into()];
+    }
+    if service.is_empty() {
+        service = vec!["any".into()];
+    }
+
+    let tsrc = nat_translation_member(v, "translated-source", uid_map);
+    let tdst = nat_translation_member(v, "translated-destination", uid_map);
+    let tsvc = nat_translation_member(v, "translated-service", uid_map);
+
+    let nat_type = match (tsrc.is_some(), tdst.is_some(), method.as_str()) {
+        (true, true, _) => NatType::Both,
+        (false, true, _) => NatType::Destination,
+        (true, false, "static") => NatType::Static,
+        _ => NatType::Source,
+    };
+
+    doc.nat_rules.push(NatRule {
+        name,
+        nat_type,
+        source,
+        destination,
+        service,
+        translated_source: tsrc,
+        translated_destination: tdst,
+        translated_service: tsvc,
+        disabled: v.get("enabled").and_then(|x| x.as_bool()) == Some(false),
+        description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
+        ..Default::default()
+    });
+}
+
+fn ingest_rule(
+    doc: &mut PolicyDocument,
+    v: &Value,
+    idx: usize,
+    uid_map: &HashMap<String, String>,
+) {
     let t = v
         .get("type")
         .and_then(|x| x.as_str())
@@ -245,24 +429,25 @@ fn ingest_rule(doc: &mut PolicyDocument, v: &Value, idx: usize) {
     let name = v
         .get("name")
         .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
         .map(PolicyDocument::sanitize_name)
         .unwrap_or_else(|| format!("cp_rule_{idx}"));
-    let action = v
+    let raw_action = v
         .get("action")
         .and_then(|a| {
             a.get("name")
                 .and_then(|n| n.as_str())
-                .or_else(|| a.as_str())
+                .or_else(|| a.as_str().map(|s| uid_map.get(s).map(String::as_str).unwrap_or(s)))
         })
         .unwrap_or("Drop");
-    let action = match action.to_ascii_lowercase().as_str() {
+    let action = match raw_action.to_ascii_lowercase().as_str() {
         "accept" | "allow" => RuleAction::Allow,
         "reject" => RuleAction::ResetBoth,
         _ => RuleAction::Drop,
     };
-    let mut source = members_of(v, "source");
-    let mut destination = members_of(v, "destination");
-    let mut service = members_of(v, "service");
+    let mut source = members_of(v, "source", uid_map);
+    let mut destination = members_of(v, "destination", uid_map);
+    let mut service = members_of(v, "service", uid_map);
     if source.is_empty() {
         source = vec!["any".into()];
     }
@@ -274,20 +459,26 @@ fn ingest_rule(doc: &mut PolicyDocument, v: &Value, idx: usize) {
     }
     doc.security_rules.push(SecurityRule {
         name,
-        from_zones: vec!["any".into()],
-        to_zones: vec!["any".into()],
         source,
         destination,
-        application: vec!["any".into()],
         service,
         action,
         disabled: v.get("enabled").and_then(|x| x.as_bool()) == Some(false),
-        log_start: false,
-        log_end: true,
         description: v.get("comments").and_then(|x| x.as_str()).map(str::to_string),
         tags: vec!["checkpoint".into()],
-        profile_group: None,
-        profiles: Default::default(),
+        source_negate: v
+            .get("source-negate")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        destination_negate: v
+            .get("destination-negate")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        service_negate: v
+            .get("service-negate")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        ..Default::default()
     });
 }
 
@@ -299,71 +490,117 @@ fn parse_checkpoint_set(text: &str) -> Result<PolicyDocument> {
             continue;
         }
         let toks = tokenize(line);
-        if toks.len() < 3 || !toks[0].eq_ignore_ascii_case("set") {
+        if toks.len() < 3 {
             continue;
         }
+        let cmd = toks[0].to_ascii_lowercase();
         let kind = toks[1].to_ascii_lowercase();
+
+        if cmd == "add" && kind == "interface" && toks.len() >= 3 {
+            doc.interfaces.push(NetworkInterface {
+                name: PolicyDocument::sanitize_name(&unquote(&toks[2])),
+                ip: None,
+                vlan_id: None,
+                parent: None,
+                zone: None,
+                role: None,
+                description: None,
+            });
+            continue;
+        }
+
+        if cmd != "set" {
+            continue;
+        }
+
         match kind.as_str() {
+            "interface" if toks.len() >= 5 => {
+                let if_name = PolicyDocument::sanitize_name(&unquote(&toks[2]));
+                if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("ipv4-address")) {
+                    if let Some(ip) = toks.get(pos + 1) {
+                        let mask = toks
+                            .iter()
+                            .position(|t| t.eq_ignore_ascii_case("mask-length"))
+                            .and_then(|p| toks.get(p + 1))
+                            .map(|s| s.as_str());
+                        let cidr = normalize_cidr(ip, mask);
+                        if let Some(existing) =
+                            doc.interfaces.iter_mut().find(|i| i.name == if_name)
+                        {
+                            existing.ip = Some(cidr);
+                        } else {
+                            doc.interfaces.push(NetworkInterface {
+                                name: if_name,
+                                ip: Some(cidr),
+                                vlan_id: None,
+                                parent: None,
+                                zone: None,
+                                role: None,
+                                description: None,
+                            });
+                        }
+                    }
+                }
+            }
+            "static-route" if toks.len() >= 4 => {
+                let dst = normalize_cidr(&toks[2], None);
+                let gw = toks
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("gateway"))
+                    .and_then(|p| toks.get(p + 1))
+                    .cloned();
+                doc.static_routes.push(StaticRoute {
+                    name: Some(format!("route_{}", doc.static_routes.len() + 1)),
+                    destination: dst,
+                    gateway: gw,
+                    interface: None,
+                    distance: None,
+                    description: None,
+                });
+            }
             "host" if toks.len() >= 5 && toks[2].eq_ignore_ascii_case("name") => {
                 let name = PolicyDocument::sanitize_name(&unquote(&toks[3]));
-                // set host name X ip-address Y
                 if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("ip-address")) {
                     if let Some(ip) = toks.get(pos + 1) {
                         doc.addresses.push(AddressObject {
                             name,
                             value: AddressValue::IpNetmask {
-                                value: format!("{}/32", unquote(ip)),
+                                value: normalize_cidr(&unquote(ip), None),
                             },
-                            description: None,
-                            tags: vec![],
+                            ..Default::default()
                         });
                     }
                 }
             }
             "network" if toks.len() >= 5 && toks[2].eq_ignore_ascii_case("name") => {
                 let name = PolicyDocument::sanitize_name(&unquote(&toks[3]));
-                let mut subnet = "0.0.0.0".to_string();
-                let mut mask = "24".to_string();
-                if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("subnet")) {
-                    if let Some(s) = toks.get(pos + 1) {
-                        subnet = unquote(s);
-                    }
-                }
-                if let Some(pos) = toks
+                let subnet = toks
                     .iter()
-                    .position(|t| t.eq_ignore_ascii_case("mask-length") || t.eq_ignore_ascii_case("subnet-mask"))
-                {
-                    if let Some(s) = toks.get(pos + 1) {
-                        mask = unquote(s);
-                    }
-                }
+                    .position(|t| t.eq_ignore_ascii_case("subnet"))
+                    .and_then(|p| toks.get(p + 1))
+                    .map(|s| unquote(s))
+                    .unwrap_or_else(|| "0.0.0.0".into());
+                let mask = toks
+                    .iter()
+                    .position(|t| {
+                        t.eq_ignore_ascii_case("mask-length")
+                            || t.eq_ignore_ascii_case("subnet-mask")
+                    })
+                    .and_then(|p| toks.get(p + 1))
+                    .map(|s| unquote(s));
                 doc.addresses.push(AddressObject {
                     name,
                     value: AddressValue::IpNetmask {
-                        value: format!("{subnet}/{mask}"),
+                        value: normalize_cidr(&subnet, mask.as_deref()),
                     },
-                    description: None,
-                    tags: vec![],
+                    ..Default::default()
                 });
             }
             "access-rule" => {
-                // set access-rule layer Network rule 1 action accept source ... destination ...
                 let mut rule = SecurityRule {
                     name: format!("cp_rule_{}", doc.security_rules.len() + 1),
-                    from_zones: vec!["any".into()],
-                    to_zones: vec!["any".into()],
-                    source: vec!["any".into()],
-                    destination: vec!["any".into()],
-                    application: vec!["any".into()],
-                    service: vec!["any".into()],
-                    action: RuleAction::Drop,
-                    disabled: false,
-                    log_start: false,
-                    log_end: true,
-                    description: None,
                     tags: vec!["checkpoint".into()],
-                    profile_group: None,
-                    profiles: Default::default(),
+                    ..Default::default()
                 };
                 if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("action")) {
                     if let Some(a) = toks.get(pos + 1) {
@@ -375,40 +612,19 @@ fn parse_checkpoint_set(text: &str) -> Result<PolicyDocument> {
                     }
                 }
                 if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("source")) {
-                    let mut members = Vec::new();
-                    for t in toks.iter().skip(pos + 1) {
-                        let l = t.to_ascii_lowercase();
-                        if matches!(l.as_str(), "destination" | "service" | "action" | "layer" | "rule") {
-                            break;
-                        }
-                        members.push(PolicyDocument::sanitize_name(&unquote(t)));
-                    }
+                    let members = collect_cp_set_members(&toks[pos + 1..]);
                     if !members.is_empty() {
                         rule.source = members;
                     }
                 }
                 if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("destination")) {
-                    let mut members = Vec::new();
-                    for t in toks.iter().skip(pos + 1) {
-                        let l = t.to_ascii_lowercase();
-                        if matches!(l.as_str(), "source" | "service" | "action" | "layer" | "rule") {
-                            break;
-                        }
-                        members.push(PolicyDocument::sanitize_name(&unquote(t)));
-                    }
+                    let members = collect_cp_set_members(&toks[pos + 1..]);
                     if !members.is_empty() {
                         rule.destination = members;
                     }
                 }
                 if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("service")) {
-                    let mut members = Vec::new();
-                    for t in toks.iter().skip(pos + 1) {
-                        let l = t.to_ascii_lowercase();
-                        if matches!(l.as_str(), "source" | "destination" | "action" | "layer" | "rule") {
-                            break;
-                        }
-                        members.push(PolicyDocument::sanitize_name(&unquote(t)));
-                    }
+                    let members = collect_cp_set_members(&toks[pos + 1..]);
                     if !members.is_empty() {
                         rule.service = members;
                     }
@@ -421,28 +637,70 @@ fn parse_checkpoint_set(text: &str) -> Result<PolicyDocument> {
     Ok(doc)
 }
 
+fn collect_cp_set_members(slice: &[String]) -> Vec<String> {
+    let mut members = Vec::new();
+    for t in slice {
+        let l = t.to_ascii_lowercase();
+        if matches!(
+            l.as_str(),
+            "source" | "destination" | "service" | "action" | "layer" | "rule"
+        ) {
+            break;
+        }
+        members.push(normalize_any(&unquote(t)));
+    }
+    members
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_json_export() {
-        let sample = r#"{
-          "objects": [
-            {"type":"host","name":"web","ipv4-address":"10.1.1.10"},
-            {"type":"service-tcp","name":"https","port":"443"},
-            {"type":"group","name":"web_grp","members":[{"name":"web"}]}
-          ],
-          "rulebase": [
-            {"type":"access-rule","name":"allow-web","action":{"name":"Accept"},
-             "source":[{"name":"Any"}],"destination":[{"name":"web"}],"service":[{"name":"https"}]}
-          ]
-        }"#;
+    fn parses_paginated_json_with_dictionary_and_nat_methods() {
+        let sample = r#"[
+          {
+            "objects-dictionary": [
+              {"uid":"u1","type":"host","name":"web","ipv4-address":"10.1.1.10"},
+              {"uid":"u2","type":"service-tcp","name":"https","port":"443"},
+              {"uid":"u-any","type":"CpmiAnyObject","name":"Any"},
+              {"uid":"u-acc","type":"RulebaseAction","name":"Accept"}
+            ],
+            "rulebase": [
+              {
+                "type":"access-section",
+                "rulebase":[
+                  {"type":"access-rule","name":"allow-web","action":"u-acc",
+                   "source":["u-any"],"destination":["u1"],"service":["u2"],
+                   "source-negate":true}
+                ]
+              }
+            ]
+          },
+          {
+            "rulebase": [
+              {
+                "type":"nat-rule",
+                "name":"nat1",
+                "method":"static",
+                "original-source":{"name":"web"},
+                "translated-source":{"name":"pub_web"},
+                "original-destination":{"name":"Any"},
+                "translated-destination":{"name":"Original"}
+              }
+            ]
+          }
+        ]"#;
         let doc = parse_checkpoint(sample).unwrap();
         assert_eq!(doc.addresses.len(), 1);
         assert_eq!(doc.services.len(), 1);
-        assert_eq!(doc.address_groups.len(), 1);
         assert_eq!(doc.security_rules.len(), 1);
         assert_eq!(doc.security_rules[0].action, RuleAction::Allow);
+        assert_eq!(doc.security_rules[0].source, vec!["any"]);
+        assert_eq!(doc.security_rules[0].destination, vec!["web"]);
+        assert!(doc.security_rules[0].source_negate);
+        assert_eq!(doc.nat_rules.len(), 1);
+        assert_eq!(doc.nat_rules[0].nat_type, NatType::Static);
+        assert_eq!(doc.nat_rules[0].translated_destination, None);
     }
 }

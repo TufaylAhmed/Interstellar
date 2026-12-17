@@ -1,12 +1,14 @@
-//! Cisco ASA / IOS-style ACL and object parser.
+//! Cisco ASA / IOS-style ACL, object, interface, route, and NAT parser.
 
-use crate::util::{tokenize, unquote};
+use crate::util::{cisco_named_port, tokenize, unquote};
 use anyhow::Result;
+use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{
-    AddressGroup, AddressObject, AddressValue, NatRule, NatType, PolicyDocument, RuleAction,
-    SecurityRule, ServiceGroup, ServiceObject, ServiceValue, Vendor,
+    AddressGroup, AddressObject, AddressValue, NatRule, NatType, NetworkInterface, PolicyDocument,
+    RuleAction, SecurityRule, SecurityZone, ServiceGroup, ServiceObject, ServiceValue, StaticRoute,
+    Vendor,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
     let mut doc = PolicyDocument::new(Vendor::Cisco);
@@ -14,11 +16,16 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
     let mut obj_service: Option<ServiceObject> = None;
     let mut grp_network: Option<AddressGroup> = None;
     let mut grp_service: Option<ServiceGroup> = None;
+    let mut cur_iface: Option<NetworkInterface> = None;
     let mut acl_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut acl_bindings: Vec<(String, String, String)> = Vec::new(); // (acl_name, dir, zone)
+    let mut defined_addrs: HashSet<String> = HashSet::new();
+    let mut defined_svcs: HashSet<String> = HashSet::new();
 
     for raw in text.lines() {
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('!') {
+        if line.is_empty() || line.starts_with('!') || line.starts_with(':') {
             continue;
         }
         let lower = line.to_ascii_lowercase();
@@ -33,11 +40,17 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
         }
         let head = toks[0].to_ascii_lowercase();
 
-        // Close previous object when a new top-level starts
+        // Treat `nat` as top-level only if unindented OR not inside an `object network` block.
         let is_top = matches!(
             head.as_str(),
-            "object" | "object-group" | "access-list" | "nat" | "hostname"
-        );
+            "object"
+                | "object-group"
+                | "access-list"
+                | "access-group"
+                | "interface"
+                | "route"
+                | "hostname"
+        ) || (head == "nat" && (!indented || obj_network.is_none()));
 
         if is_top {
             flush_cisco(
@@ -46,6 +59,8 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                 &mut obj_service,
                 &mut grp_network,
                 &mut grp_service,
+                &mut cur_iface,
+                &mut defined_addrs,
             );
         }
 
@@ -55,6 +70,63 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     doc.source_name = Some(unquote(&toks[1]));
                 }
             }
+            "interface" if toks.len() >= 2 => {
+                cur_iface = Some(NetworkInterface {
+                    name: PolicyDocument::sanitize_name(&toks[1]),
+                    ip: None,
+                    vlan_id: None,
+                    parent: None,
+                    zone: None,
+                    role: None,
+                    description: None,
+                });
+            }
+            "nameif" if cur_iface.is_some() && toks.len() >= 2 => {
+                let zone_name = PolicyDocument::sanitize_name(&unquote(&toks[1]));
+                if let Some(i) = cur_iface.as_mut() {
+                    i.zone = Some(zone_name.clone());
+                    let ifname = i.name.clone();
+                    if let Some(z) = doc.zones.iter_mut().find(|z| z.name == zone_name) {
+                        if !z.interfaces.contains(&ifname) {
+                            z.interfaces.push(ifname);
+                        }
+                    } else {
+                        doc.zones.push(SecurityZone {
+                            name: zone_name,
+                            interfaces: vec![ifname],
+                            description: None,
+                        });
+                    }
+                }
+            }
+            "ip" if cur_iface.is_some()
+                && toks.len() >= 4
+                && toks[1].eq_ignore_ascii_case("address") =>
+            {
+                if let Some(i) = cur_iface.as_mut() {
+                    i.ip = Some(normalize_cidr(&toks[2], Some(&toks[3])));
+                }
+            }
+            "vlan" if cur_iface.is_some() && toks.len() >= 2 => {
+                if let Some(i) = cur_iface.as_mut() {
+                    i.vlan_id = toks[1].parse::<u16>().ok();
+                }
+            }
+            "route" if toks.len() >= 5 => {
+                // route outside 0.0.0.0 0.0.0.0 203.0.113.1 [dist]
+                let iface = PolicyDocument::sanitize_name(&toks[1]);
+                let dst = normalize_cidr(&toks[2], Some(&toks[3]));
+                let gw = toks[4].clone();
+                let dist = toks.get(5).and_then(|s| s.parse::<u32>().ok());
+                doc.static_routes.push(StaticRoute {
+                    name: Some(format!("route_{}", doc.static_routes.len() + 1)),
+                    destination: dst,
+                    gateway: Some(gw),
+                    interface: Some(iface),
+                    distance: dist,
+                    description: None,
+                });
+            }
             "object" if toks.len() >= 3 => {
                 let kind = toks[1].to_ascii_lowercase();
                 let name = PolicyDocument::sanitize_name(&unquote(&toks[2]));
@@ -62,18 +134,13 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     "network" => {
                         obj_network = Some(AddressObject {
                             name,
-                            value: AddressValue::IpNetmask {
-                                value: "0.0.0.0/0".into(),
-                            },
-                            description: None,
-                            tags: vec![],
+                            ..Default::default()
                         });
                     }
                     "service" => {
                         obj_service = Some(ServiceObject {
                             name,
-                            value: ServiceValue::Any,
-                            description: None,
+                            ..Default::default()
                         });
                     }
                     _ => {
@@ -87,12 +154,12 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     match head.as_str() {
                         "host" if toks.len() >= 2 => {
                             a.value = AddressValue::IpNetmask {
-                                value: format!("{}/32", toks[1]),
+                                value: normalize_cidr(&toks[1], None),
                             };
                         }
                         "subnet" if toks.len() >= 3 => {
                             a.value = AddressValue::IpNetmask {
-                                value: format!("{}/{}", toks[1], toks[2]),
+                                value: normalize_cidr(&toks[1], Some(&toks[2])),
                             };
                         }
                         "range" if toks.len() >= 3 => {
@@ -115,20 +182,35 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     }
                 }
             }
-            "service" if obj_service.is_some() && toks.len() >= 3 => {
+            "nat" if indented && obj_network.is_some() => {
+                // Object-level auto-NAT: `nat (inside,outside) static X` or `dynamic interface`
+                if let Some(obj) = obj_network.as_ref() {
+                    let nat = parse_cisco_object_nat(&obj.name, &toks, line, doc.nat_rules.len() + 1);
+                    doc.nat_rules.push(nat);
+                }
+            }
+            "service" if obj_service.is_some() && toks.len() >= 2 => {
                 if let Some(s) = obj_service.as_mut() {
                     let proto = toks[1].to_ascii_lowercase();
-                    // service tcp destination eq 443
-                    let port = toks
-                        .iter()
-                        .skip(2)
-                        .find(|t| t.chars().all(|c| c.is_ascii_digit() || c == '-'))
-                        .cloned()
-                        .unwrap_or_else(|| "any".into());
+                    let port = parse_asa_port_expr(&toks, 2);
                     s.value = match proto.as_str() {
-                        "tcp" => ServiceValue::Tcp { port },
-                        "udp" => ServiceValue::Udp { port },
-                        "tcp-udp" => ServiceValue::TcpUdp { port },
+                        "tcp" => ServiceValue::Tcp {
+                            port,
+                            source_port: None,
+                        },
+                        "udp" => ServiceValue::Udp {
+                            port,
+                            source_port: None,
+                        },
+                        "tcp-udp" => ServiceValue::TcpUdp {
+                            port,
+                            udp_port: None,
+                            source_port: None,
+                        },
+                        "icmp" | "icmp6" => ServiceValue::Icmp {
+                            icmp_type: None,
+                            icmp_code: None,
+                        },
                         _ => ServiceValue::Any,
                     };
                 }
@@ -161,30 +243,21 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                             .push(PolicyDocument::sanitize_name(&unquote(&toks[2])));
                     } else if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("host") {
                         let host = toks[2].clone();
-                        let n = PolicyDocument::sanitize_name(&format!("host_{host}"));
-                        doc.addresses.push(AddressObject {
-                            name: n.clone(),
-                            value: AddressValue::IpNetmask {
-                                value: format!("{host}/32"),
-                            },
-                            description: None,
-                            tags: vec![],
-                        });
+                        let n = ensure_inline_addr(
+                            &mut doc,
+                            &mut defined_addrs,
+                            &format!("host_{host}"),
+                            normalize_cidr(&host, None),
+                        );
                         g.members.push(n);
                     } else if toks.len() >= 3 {
-                        let n = PolicyDocument::sanitize_name(&format!(
-                            "net_{}_{}",
-                            toks[1].replace('.', "_"),
-                            toks[2].replace('.', "_")
-                        ));
-                        doc.addresses.push(AddressObject {
-                            name: n.clone(),
-                            value: AddressValue::IpNetmask {
-                                value: format!("{}/{}", toks[1], toks[2]),
-                            },
-                            description: None,
-                            tags: vec![],
-                        });
+                        let cidr = normalize_cidr(&toks[1], Some(&toks[2]));
+                        let n = ensure_inline_addr(
+                            &mut doc,
+                            &mut defined_addrs,
+                            &format!("net_{}", cidr.replace(['.', '/'], "_")),
+                            cidr,
+                        );
                         g.members.push(n);
                     }
                 }
@@ -194,19 +267,39 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("object") {
                         g.members
                             .push(PolicyDocument::sanitize_name(&unquote(&toks[2])));
-                    } else if toks.len() >= 3 {
-                        let proto = toks[1].to_ascii_lowercase();
-                        let port = toks.last().cloned().unwrap_or_else(|| "any".into());
+                    } else if toks.len() >= 2 {
+                        let (proto, start_idx) = if head == "port-object" {
+                            ("tcp".to_string(), 1usize)
+                        } else {
+                            (toks[1].to_ascii_lowercase(), 2usize)
+                        };
+                        let port = parse_asa_port_expr(&toks, start_idx);
                         let n = PolicyDocument::sanitize_name(&format!("{proto}_{port}"));
-                        doc.services.push(ServiceObject {
-                            name: n.clone(),
-                            value: match proto.as_str() {
-                                "udp" => ServiceValue::Udp { port },
-                                "tcp-udp" => ServiceValue::TcpUdp { port },
-                                _ => ServiceValue::Tcp { port },
-                            },
-                            description: None,
-                        });
+                        if defined_svcs.insert(n.clone()) {
+                            doc.services.push(ServiceObject {
+                                name: n.clone(),
+                                value: match proto.as_str() {
+                                    "udp" => ServiceValue::Udp {
+                                        port,
+                                        source_port: None,
+                                    },
+                                    "tcp-udp" => ServiceValue::TcpUdp {
+                                        port,
+                                        udp_port: None,
+                                        source_port: None,
+                                    },
+                                    "icmp" | "icmp6" => ServiceValue::Icmp {
+                                        icmp_type: None,
+                                        icmp_code: None,
+                                    },
+                                    _ => ServiceValue::Tcp {
+                                        port,
+                                        source_port: None,
+                                    },
+                                },
+                                description: None,
+                            });
+                        }
                         g.members.push(n);
                     }
                 }
@@ -221,12 +314,23 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     }
                 }
             }
+            "access-group" if toks.len() >= 5 => {
+                // access-group OUTSIDE_IN in interface outside
+                let acl_name = PolicyDocument::sanitize_name(&toks[1]);
+                let dir = toks[2].to_ascii_lowercase();
+                if let Some(if_pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("interface")) {
+                    if let Some(zone) = toks.get(if_pos + 1) {
+                        acl_bindings.push((acl_name, dir, PolicyDocument::sanitize_name(zone)));
+                    }
+                }
+            }
             "access-list" if toks.len() >= 4 => {
-                // access-list OUT extended permit tcp object A object B eq 443
                 let acl_name = PolicyDocument::sanitize_name(&toks[1]);
                 let idx = acl_counts.entry(acl_name.clone()).or_insert(0);
                 *idx += 1;
                 let n = *idx;
+
+                let inactive = toks.iter().any(|t| t.eq_ignore_ascii_case("inactive"));
 
                 let mut i = 2usize;
                 let mut extended = false;
@@ -254,121 +358,85 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
                     let proto = toks[i].to_ascii_lowercase();
                     i += 1;
                     if proto != "ip" && proto != "any" {
-                        if proto == "object" && i < toks.len() {
+                        if (proto == "object" || proto == "object-group") && i < toks.len() {
                             service = vec![PolicyDocument::sanitize_name(&toks[i])];
                             i += 1;
-                        } else if proto == "object-group" && i < toks.len() {
-                            service = vec![PolicyDocument::sanitize_name(&toks[i])];
-                            i += 1;
-                        } else if proto == "tcp" || proto == "udp" {
-                            // will attach port later if eq present
-                            service = vec![proto.clone()];
+                        } else if proto == "tcp" || proto == "udp" || proto == "icmp" {
+                            service = vec![proto];
                         } else {
                             service = vec![proto];
                         }
                     }
-                    if let Some((s, ni)) = parse_acl_addr(&toks, i) {
+                    if let Some((s, ni)) = parse_acl_addr(&toks, i, &mut doc, &mut defined_addrs) {
                         source = s;
                         i = ni;
                     }
-                    if let Some((d, ni)) = parse_acl_addr(&toks, i) {
+                    if let Some((d, ni)) = parse_acl_addr(&toks, i, &mut doc, &mut defined_addrs) {
                         destination = d;
                         i = ni;
                     }
-                    // eq PORT at end
-                    if i < toks.len() && toks[i].eq_ignore_ascii_case("eq") && i + 1 < toks.len() {
-                        let port = toks[i + 1].clone();
-                        if service.len() == 1 && (service[0] == "tcp" || service[0] == "udp") {
-                            let proto = service[0].clone();
+                    if i < toks.len() && (service == ["tcp"] || service == ["udp"]) {
+                        let proto = service[0].clone();
+                        let port = parse_asa_port_expr(&toks, i);
+                        if port != "any" {
                             let svc_name =
                                 PolicyDocument::sanitize_name(&format!("{proto}_{port}"));
+                            if defined_svcs.insert(svc_name.clone()) {
+                                doc.services.push(ServiceObject {
+                                    name: svc_name.clone(),
+                                    value: if proto == "udp" {
+                                        ServiceValue::Udp {
+                                            port,
+                                            source_port: None,
+                                        }
+                                    } else {
+                                        ServiceValue::Tcp {
+                                            port,
+                                            source_port: None,
+                                        }
+                                    },
+                                    description: None,
+                                });
+                            }
+                            service = vec![svc_name];
+                        }
+                    } else if service == ["icmp"] {
+                        let svc_name = "icmp_any".to_string();
+                        if defined_svcs.insert(svc_name.clone()) {
                             doc.services.push(ServiceObject {
                                 name: svc_name.clone(),
-                                value: if proto == "udp" {
-                                    ServiceValue::Udp { port }
-                                } else {
-                                    ServiceValue::Tcp { port }
+                                value: ServiceValue::Icmp {
+                                    icmp_type: None,
+                                    icmp_code: None,
                                 },
                                 description: None,
                             });
-                            service = vec![svc_name];
                         }
+                        service = vec![svc_name];
                     }
                 } else if i < toks.len() {
-                    // standard ACL
-                    if let Some((s, _)) = parse_acl_addr(&toks, i) {
+                    if let Some((s, _)) = parse_acl_addr(&toks, i, &mut doc, &mut defined_addrs) {
                         source = s;
                     }
                 }
 
                 doc.security_rules.push(SecurityRule {
                     name: format!("{acl_name}_{n}"),
-                    from_zones: vec!["any".into()],
-                    to_zones: vec!["any".into()],
                     source,
                     destination,
-                    application: vec!["any".into()],
                     service,
                     action,
-                    disabled: false,
-                    log_start: false,
-                    log_end: true,
+                    disabled: inactive,
                     description: Some(format!("from ACL {acl_name}")),
-                    tags: vec!["cisco-acl".into()],
-                    profile_group: None,
-                    profiles: Default::default(),
+                    tags: vec!["cisco-acl".into(), acl_name],
+                    ..Default::default()
                 });
             }
             "nat" if toks.len() >= 3 => {
-                // nat (inside,outside) source static obj1 obj2
-                let name = format!("nat_{}", doc.nat_rules.len() + 1);
-                let mut nat = NatRule {
-                    name,
-                    nat_type: NatType::Source,
-                    from_zones: vec!["any".into()],
-                    to_zones: vec!["any".into()],
-                    source: vec!["any".into()],
-                    destination: vec!["any".into()],
-                    service: vec!["any".into()],
-                    translated_source: None,
-                    translated_destination: None,
-                    translated_service: None,
-                    disabled: false,
-                    description: Some(line.to_string()),
-                };
-                if let Some(paren) = toks.iter().find(|t| t.starts_with('(')) {
-                    let zones = paren.trim_matches(|c| c == '(' || c == ')');
-                    let parts: Vec<_> = zones.split(',').map(|s| s.trim().to_string()).collect();
-                    if parts.len() == 2 {
-                        nat.from_zones = vec![PolicyDocument::sanitize_name(&parts[0])];
-                        nat.to_zones = vec![PolicyDocument::sanitize_name(&parts[1])];
-                    }
-                }
-                if lower.contains("destination") {
-                    nat.nat_type = NatType::Destination;
-                } else if lower.contains("static") {
-                    nat.nat_type = NatType::Static;
-                }
-                // crude object capture
-                if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("static")) {
-                    if toks.len() > pos + 2 {
-                        nat.source = vec![PolicyDocument::sanitize_name(&toks[pos + 1])];
-                        nat.translated_source =
-                            Some(PolicyDocument::sanitize_name(&toks[pos + 2]));
-                    }
-                } else if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("dynamic"))
-                {
-                    if toks.len() > pos + 2 {
-                        nat.source = vec![PolicyDocument::sanitize_name(&toks[pos + 1])];
-                        nat.translated_source =
-                            Some(PolicyDocument::sanitize_name(&toks[pos + 2]));
-                    }
-                }
-                doc.nat_rules.push(nat);
+                doc.nat_rules
+                    .push(parse_cisco_twice_nat(&toks, line, doc.nat_rules.len() + 1));
             }
-            _ => {
-                // continuation lines for object-group already handled via network-object
-            }
+            _ => {}
         }
     }
 
@@ -378,8 +446,208 @@ pub fn parse_cisco(text: &str) -> Result<PolicyDocument> {
         &mut obj_service,
         &mut grp_network,
         &mut grp_service,
+        &mut cur_iface,
+        &mut defined_addrs,
     );
+
+    // Apply `access-group <ACL> in|out interface <ZONE>` bindings to matching ACL rules.
+    for (acl_name, dir, zone) in acl_bindings {
+        for r in &mut doc.security_rules {
+            if r.tags.iter().any(|t| t == &acl_name) {
+                if dir == "in" {
+                    r.from_zones = vec![zone.clone()];
+                } else if dir == "out" {
+                    r.to_zones = vec![zone.clone()];
+                }
+            }
+        }
+    }
+
     Ok(doc)
+}
+
+fn parse_cisco_zones(toks: &[String]) -> (Vec<String>, Vec<String>) {
+    if let Some(paren) = toks.iter().find(|t| t.starts_with('(') && t.ends_with(')')) {
+        let zones = paren.trim_matches(|c| c == '(' || c == ')');
+        let parts: Vec<_> = zones
+            .split(',')
+            .map(|s| {
+                let s = s.trim();
+                if s.eq_ignore_ascii_case("any") {
+                    "any".into()
+                } else {
+                    PolicyDocument::sanitize_name(s)
+                }
+            })
+            .collect();
+        if parts.len() == 2 {
+            return (vec![parts[0].clone()], vec![parts[1].clone()]);
+        }
+    }
+    (vec!["any".into()], vec!["any".into()])
+}
+
+fn parse_cisco_object_nat(obj_name: &str, toks: &[String], raw_line: &str, idx: usize) -> NatRule {
+    let (from_zones, to_zones) = parse_cisco_zones(toks);
+    let mut nat = NatRule {
+        name: format!("autonat_{obj_name}_{idx}"),
+        nat_type: NatType::Source,
+        from_zones: from_zones.clone(),
+        to_zones: to_zones.clone(),
+        source: vec![obj_name.to_string()],
+        description: Some(raw_line.to_string()),
+        ..Default::default()
+    };
+
+    if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("static")) {
+        nat.nat_type = NatType::Static;
+        if let Some(mapped) = toks.get(pos + 1) {
+            if mapped.eq_ignore_ascii_case("interface") {
+                nat.source_translation_interface = to_zones.first().cloned();
+            } else {
+                nat.translated_source = Some(PolicyDocument::sanitize_name(mapped));
+            }
+        }
+    } else if let Some(pos) = toks.iter().position(|t| t.eq_ignore_ascii_case("dynamic")) {
+        nat.nat_type = NatType::Source;
+        if let Some(mapped) = toks.get(pos + 1) {
+            if mapped.eq_ignore_ascii_case("interface") {
+                nat.source_translation_interface = to_zones.first().cloned();
+            } else {
+                nat.translated_source = Some(PolicyDocument::sanitize_name(mapped));
+            }
+        }
+    }
+    nat
+}
+
+fn parse_cisco_twice_nat(toks: &[String], raw_line: &str, idx: usize) -> NatRule {
+    let (from_zones, to_zones) = parse_cisco_zones(toks);
+    let mut nat = NatRule {
+        name: format!("nat_{idx}"),
+        nat_type: NatType::Source,
+        from_zones,
+        to_zones: to_zones.clone(),
+        description: Some(raw_line.to_string()),
+        ..Default::default()
+    };
+
+    let src_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("source"));
+    let dst_pos = toks
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("destination"));
+
+    let mut has_src_nat = false;
+    let mut has_dst_nat = false;
+    let mut src_is_static = false;
+
+    if let Some(sp) = src_pos {
+        if let Some(mode) = toks.get(sp + 1) {
+            src_is_static = mode.eq_ignore_ascii_case("static");
+            if let Some(orig) = toks.get(sp + 2) {
+                nat.source = vec![normalize_cisco_nat_arg(orig)];
+            }
+            if let Some(mapped) = toks.get(sp + 3) {
+                if mapped.eq_ignore_ascii_case("interface") {
+                    nat.source_translation_interface = to_zones.first().cloned();
+                    has_src_nat = true;
+                } else {
+                    nat.translated_source = Some(normalize_cisco_nat_arg(mapped));
+                    has_src_nat = true;
+                }
+            }
+        }
+    }
+
+    if let Some(dp) = dst_pos {
+        if let Some(_mode) = toks.get(dp + 1) {
+            if let Some(orig) = toks.get(dp + 2) {
+                nat.destination = vec![normalize_cisco_nat_arg(orig)];
+            }
+            if let Some(mapped) = toks.get(dp + 3) {
+                nat.translated_destination = Some(normalize_cisco_nat_arg(mapped));
+                has_dst_nat = true;
+            }
+        }
+    }
+
+    nat.nat_type = match (has_src_nat, has_dst_nat, src_is_static) {
+        (true, true, _) => NatType::Both,
+        (false, true, _) => NatType::Destination,
+        (true, false, true) => NatType::Static,
+        _ => NatType::Source,
+    };
+
+    nat
+}
+
+fn normalize_cisco_nat_arg(s: &str) -> String {
+    if s.eq_ignore_ascii_case("any") || s.eq_ignore_ascii_case("any4") {
+        "any".into()
+    } else {
+        PolicyDocument::sanitize_name(s)
+    }
+}
+
+fn parse_asa_port_expr(toks: &[String], start: usize) -> String {
+    let mut i = start;
+    while i < toks.len() {
+        let t = toks[i].to_ascii_lowercase();
+        match t.as_str() {
+            "eq" => {
+                if let Some(p) = toks.get(i + 1) {
+                    return resolve_asa_port(p);
+                }
+            }
+            "range" => {
+                if let (Some(a), Some(b)) = (toks.get(i + 1), toks.get(i + 2)) {
+                    return format!("{}-{}", resolve_asa_port(a), resolve_asa_port(b));
+                }
+            }
+            "gt" => {
+                if let Some(p) = toks.get(i + 1) {
+                    if let Ok(n) = resolve_asa_port(p).parse::<u16>() {
+                        return format!("{}-65535", n.saturating_add(1));
+                    }
+                }
+            }
+            "lt" => {
+                if let Some(p) = toks.get(i + 1) {
+                    if let Ok(n) = resolve_asa_port(p).parse::<u16>() {
+                        return format!("1-{}", n.saturating_sub(1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    "any".into()
+}
+
+fn resolve_asa_port(raw: &str) -> String {
+    if let Some(num) = cisco_named_port(raw) {
+        num.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn ensure_inline_addr(
+    doc: &mut PolicyDocument,
+    defined_addrs: &mut HashSet<String>,
+    raw_name: &str,
+    cidr: String,
+) -> String {
+    let name = PolicyDocument::sanitize_name(raw_name);
+    if defined_addrs.insert(name.clone()) {
+        doc.addresses.push(AddressObject {
+            name: name.clone(),
+            value: AddressValue::IpNetmask { value: cidr },
+            ..Default::default()
+        });
+    }
+    name
 }
 
 fn flush_cisco(
@@ -388,22 +656,44 @@ fn flush_cisco(
     obj_service: &mut Option<ServiceObject>,
     grp_network: &mut Option<AddressGroup>,
     grp_service: &mut Option<ServiceGroup>,
+    cur_iface: &mut Option<NetworkInterface>,
+    defined_addrs: &mut HashSet<String>,
 ) {
     if let Some(a) = obj_network.take() {
-        doc.addresses.push(a);
+        if defined_addrs.insert(a.name.clone()) {
+            doc.addresses.push(a);
+        } else if a.value != (AddressValue::IpNetmask { value: "0.0.0.0/0".into() }) {
+            if let Some(existing) = doc.addresses.iter_mut().find(|x| x.name == a.name) {
+                existing.value = a.value;
+            }
+        }
     }
     if let Some(s) = obj_service.take() {
-        doc.services.push(s);
+        if !doc.services.iter().any(|x| x.name == s.name) {
+            doc.services.push(s);
+        }
     }
     if let Some(g) = grp_network.take() {
-        doc.address_groups.push(g);
+        if !doc.address_groups.iter().any(|x| x.name == g.name) {
+            doc.address_groups.push(g);
+        }
     }
     if let Some(g) = grp_service.take() {
-        doc.service_groups.push(g);
+        if !doc.service_groups.iter().any(|x| x.name == g.name) {
+            doc.service_groups.push(g);
+        }
+    }
+    if let Some(i) = cur_iface.take() {
+        doc.interfaces.push(i);
     }
 }
 
-fn parse_acl_addr(toks: &[String], i: usize) -> Option<(Vec<String>, usize)> {
+fn parse_acl_addr(
+    toks: &[String],
+    i: usize,
+    doc: &mut PolicyDocument,
+    defined_addrs: &mut HashSet<String>,
+) -> Option<(Vec<String>, usize)> {
     if i >= toks.len() {
         return None;
     }
@@ -412,25 +702,28 @@ fn parse_acl_addr(toks: &[String], i: usize) -> Option<(Vec<String>, usize)> {
         "any" | "any4" | "any6" => Some((vec!["any".into()], i + 1)),
         "host" if i + 1 < toks.len() => {
             let host = &toks[i + 1];
-            Some((
-                vec![PolicyDocument::sanitize_name(&format!("host_{host}"))],
-                i + 2,
-            ))
+            let n = ensure_inline_addr(
+                doc,
+                defined_addrs,
+                &format!("host_{host}"),
+                normalize_cidr(host, None),
+            );
+            Some((vec![n], i + 2))
         }
         "object" | "object-group" if i + 1 < toks.len() => Some((
             vec![PolicyDocument::sanitize_name(&toks[i + 1])],
             i + 2,
         )),
         _ if t.contains('.') => {
-            // ip mask
             if i + 1 < toks.len() {
-                Some((
-                    vec![PolicyDocument::sanitize_name(&format!(
-                        "net_{}",
-                        toks[i].replace('.', "_")
-                    ))],
-                    i + 2,
-                ))
+                let cidr = normalize_cidr(&toks[i], Some(&toks[i + 1]));
+                let n = ensure_inline_addr(
+                    doc,
+                    defined_addrs,
+                    &format!("net_{}", cidr.replace(['.', '/'], "_")),
+                    cidr,
+                );
+                Some((vec![n], i + 2))
             } else {
                 Some((vec![PolicyDocument::sanitize_name(&toks[i])], i + 1))
             }
@@ -444,28 +737,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_asa_objects_and_acl() {
+    fn parses_asa_cidr_autonat_twicenat_and_access_group() {
         let sample = r#"
 ASA Version 9.12(4)
 hostname fw1
-object network WEB
- host 10.1.1.10
+interface GigabitEthernet0/0
+ nameif outside
+ ip address 203.0.113.2 255.255.255.252
+interface GigabitEthernet0/1
+ nameif inside
+ ip address 10.0.0.1 255.255.255.0
 object network USERS
  subnet 10.0.0.0 255.255.255.0
-object-group network INTERNAL
- network-object object USERS
- network-object object WEB
-object service HTTPS
- service tcp destination eq 443
-access-list OUTSIDE_IN extended permit tcp object USERS object WEB eq 443
-access-list OUTSIDE_IN extended deny ip any any
-nat (inside,outside) source static USERS USERS
+ nat (inside,outside) dynamic interface
+object network WEB
+ host 10.1.1.10
+access-list OUTSIDE_IN extended permit tcp any host 10.1.1.10 eq www
+access-list OUTSIDE_IN extended deny ip any any inactive
+access-group OUTSIDE_IN in interface outside
+nat (inside,outside) source static USERS USERS destination static WEB WEB
+route outside 0.0.0.0 0.0.0.0 203.0.113.1
 "#;
         let doc = parse_cisco(sample).unwrap();
-        assert!(doc.addresses.len() >= 2);
-        assert_eq!(doc.address_groups.len(), 1);
-        assert!(!doc.security_rules.is_empty());
-        assert_eq!(doc.security_rules[0].action, RuleAction::Allow);
-        assert!(!doc.nat_rules.is_empty());
+        assert_eq!(doc.interfaces.len(), 2);
+        assert_eq!(doc.zones.len(), 2);
+        assert_eq!(doc.static_routes.len(), 1);
+        assert_eq!(
+            doc.addresses[0].value,
+            AddressValue::IpNetmask {
+                value: "10.0.0.0/24".into()
+            }
+        );
+        // inline host 10.1.1.10 was auto-created
+        assert!(doc.addresses.iter().any(|a| a.name == "host_10.1.1.10"));
+        assert_eq!(doc.security_rules[0].from_zones, vec!["outside"]);
+        assert!(doc.security_rules[1].disabled);
+        assert_eq!(doc.nat_rules.len(), 2);
+        assert_eq!(
+            doc.nat_rules[0].source_translation_interface.as_deref(),
+            Some("outside")
+        );
+        assert_eq!(doc.nat_rules[1].nat_type, NatType::Both);
     }
 }

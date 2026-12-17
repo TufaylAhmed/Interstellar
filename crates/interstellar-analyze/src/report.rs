@@ -16,14 +16,16 @@ pub fn report_markdown(doc: &PolicyDocument, analysis: &AnalysisReport) -> Strin
     out.push_str(&format!("| Addresses | {} |\n", s.addresses));
     out.push_str(&format!("| Address groups | {} |\n", s.address_groups));
     out.push_str(&format!("| Services | {} |\n", s.services));
+    out.push_str(&format!("| Service groups | {} |\n", s.service_groups));
     out.push_str(&format!("| Security rules | {} |\n", s.security_rules));
     out.push_str(&format!("| NAT rules | {} |\n", s.nat_rules));
     out.push_str(&format!("| Allow rules | {} |\n", analysis.stats.allow_rules));
     out.push_str(&format!("| Deny/other | {} |\n", analysis.stats.deny_rules));
-    out.push_str(&format!(
-        "| Disabled | {} |\n\n",
-        analysis.stats.disabled_rules
-    ));
+    out.push_str(&format!("| Disabled | {} |\n", analysis.stats.disabled_rules));
+    out.push_str(&format!("| Interfaces | {} |\n", analysis.stats.interfaces));
+    out.push_str(&format!("| Zones | {} |\n", analysis.stats.zones));
+    out.push_str(&format!("| Static routes | {} |\n", analysis.stats.static_routes));
+    out.push_str(&format!("| Schedules | {} |\n\n", analysis.stats.schedules));
 
     section_list(&mut out, "Unused addresses", &analysis.unused_addresses);
     section_list(&mut out, "Unused services", &analysis.unused_services);
@@ -60,7 +62,6 @@ pub fn report_markdown(doc: &PolicyDocument, analysis: &AnalysisReport) -> Strin
 
 pub fn report_html(doc: &PolicyDocument, analysis: &AnalysisReport) -> String {
     let md_like = report_markdown(doc, analysis);
-    // Minimal HTML wrap — keep simple, no markdown engine dependency.
     let escaped = html_escape(&md_like);
     format!(
         r#"<!DOCTYPE html>

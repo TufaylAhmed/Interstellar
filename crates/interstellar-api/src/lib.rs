@@ -2,8 +2,8 @@
 
 mod workspace;
 
-use axum::extract::{Multipart, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
+use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
@@ -94,6 +94,23 @@ pub async fn serve(
         projects_dir,
     };
 
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            let s = origin.to_str().unwrap_or("");
+            s.starts_with("http://127.0.0.1")
+                || s.starts_with("http://localhost")
+                || s.starts_with("http://[::1]")
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::CONTENT_TYPE]);
+
     let app = Router::new()
         .route(
             "/api/health",
@@ -154,7 +171,8 @@ pub async fn serve(
             get(workspace::ws_export_ir),
         )
         .fallback_service(ServeDir::new(static_dir).append_index_html_on_directories(true))
-        .layer(CorsLayer::permissive())
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(cors)
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

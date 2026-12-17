@@ -93,7 +93,10 @@ body {
   margin: 0 0 6px;
 }
 .meta { color: var(--muted); font-size: 12px; }
-.top-actions, .export-actions, .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
+.top-actions, .export-actions, .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.search-input { max-width: 320px; }
+.pager { display: inline-flex; gap: 8px; align-items: center; margin-left: auto; }
+.pager button { padding: 6px 10px; font-size: 11px; }
 
 .stats {
   display: grid;

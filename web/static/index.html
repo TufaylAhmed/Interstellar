@@ -56,7 +56,7 @@
 
         <div id="tab-sources" class="tab-panel">
           <div class="panel import-panel">
-            <h2>Import & merge config</h2>
+            <h2>Import &amp; merge config</h2>
             <div class="row">
               <div>
                 <label>Vendor</label>
@@ -95,6 +95,8 @@
         <div id="tab-addresses" class="tab-panel hidden">
           <div class="panel toolbar">
             <button id="btn-add-address">Add address</button>
+            <input id="addr-search" class="search-input" type="search" placeholder="Search addresses (name or value)..." />
+            <div id="addr-pager" class="pager"></div>
           </div>
           <div class="panel">
             <table>
@@ -107,6 +109,8 @@
         <div id="tab-services" class="tab-panel hidden">
           <div class="panel toolbar">
             <button id="btn-add-service">Add service</button>
+            <input id="svc-search" class="search-input" type="search" placeholder="Search services..." />
+            <div id="svc-pager" class="pager"></div>
           </div>
           <div class="panel">
             <table>
@@ -119,6 +123,8 @@
         <div id="tab-rules" class="tab-panel hidden">
           <div class="panel toolbar">
             <button id="btn-add-rule">Add rule</button>
+            <input id="rule-search" class="search-input" type="search" placeholder="Search rules (name, zone, src, dst, svc)..." />
+            <div id="rule-pager" class="pager"></div>
           </div>
           <div class="panel table-scroll">
             <table>
@@ -134,6 +140,10 @@
         </div>
 
         <div id="tab-nat" class="tab-panel hidden">
+          <div class="panel toolbar">
+            <input id="nat-search" class="search-input" type="search" placeholder="Search NAT rules..." />
+            <div id="nat-pager" class="pager"></div>
+          </div>
           <div class="panel">
             <table>
               <thead>

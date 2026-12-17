@@ -1,9 +1,10 @@
 //! Vendor-neutral intermediate representation for firewall policy conversion.
 
+pub mod net;
 pub mod project;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +37,9 @@ pub enum AddressValue {
     IpRange { from: String, to: String },
     Fqdn { value: String },
     IpWildcard { ip: String, mask: String },
+    Country { code: String },
+    Mac { value: String },
+    Dynamic { sub_type: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,22 @@ pub struct AddressObject {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_interface: Option<String>,
+}
+
+impl Default for AddressObject {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            value: AddressValue::IpNetmask {
+                value: "0.0.0.0/0".into(),
+            },
+            description: None,
+            tags: Vec::new(),
+            associated_interface: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +79,32 @@ pub struct AddressGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServiceValue {
-    Tcp { port: String },
-    Udp { port: String },
-    TcpUdp { port: String },
-    Protocol { protocol: u8 },
+    Tcp {
+        port: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_port: Option<String>,
+    },
+    Udp {
+        port: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_port: Option<String>,
+    },
+    TcpUdp {
+        port: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_port: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_port: Option<String>,
+    },
+    Icmp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icmp_type: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icmp_code: Option<u8>,
+    },
+    Protocol {
+        protocol: u8,
+    },
     Any,
 }
 
@@ -72,6 +114,16 @@ pub struct ServiceObject {
     pub value: ServiceValue,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+impl Default for ServiceObject {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            value: ServiceValue::Any,
+            description: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +188,49 @@ pub struct SecurityRule {
     pub profile_group: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub source_negate: bool,
+    #[serde(default)]
+    pub destination_negate: bool,
+    #[serde(default)]
+    pub service_negate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_users: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internet_services: Vec<String>,
+    #[serde(default)]
+    pub nat_enabled: bool,
+}
+
+impl Default for SecurityRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            from_zones: default_any(),
+            to_zones: default_any(),
+            source: default_any(),
+            destination: default_any(),
+            application: default_any_app(),
+            service: default_any(),
+            action: RuleAction::Deny,
+            disabled: false,
+            log_start: false,
+            log_end: true,
+            description: None,
+            tags: Vec::new(),
+            profile_group: None,
+            profiles: BTreeMap::new(),
+            source_negate: false,
+            destination_negate: false,
+            service_negate: false,
+            source_users: Vec::new(),
+            schedule: None,
+            internet_services: Vec::new(),
+            nat_enabled: false,
+        }
+    }
 }
 
 fn default_any() -> Vec<String> {
@@ -154,6 +249,7 @@ pub enum NatType {
     Source,
     Destination,
     Static,
+    Both,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +276,37 @@ pub struct NatRule {
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_translation_interface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+impl Default for NatRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            nat_type: NatType::Source,
+            from_zones: default_any(),
+            to_zones: default_any(),
+            source: default_any(),
+            destination: default_any(),
+            service: default_any(),
+            translated_source: None,
+            translated_destination: None,
+            translated_service: None,
+            disabled: false,
+            description: None,
+            source_translation_interface: None,
+            original_port: None,
+            translated_port: None,
+            protocol: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +352,59 @@ pub struct SecurityProfileGroup {
     pub wildfire: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterface {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityZone {
+    pub name: String,
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleObject {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub days: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyDocument {
     pub vendor: Vendor,
@@ -251,6 +431,14 @@ pub struct PolicyDocument {
     #[serde(default)]
     pub profile_groups: Vec<SecurityProfileGroup>,
     #[serde(default)]
+    pub interfaces: Vec<NetworkInterface>,
+    #[serde(default)]
+    pub zones: Vec<SecurityZone>,
+    #[serde(default)]
+    pub static_routes: Vec<StaticRoute>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleObject>,
+    #[serde(default)]
     pub warnings: Vec<String>,
 }
 
@@ -269,6 +457,11 @@ impl PolicyDocument {
     }
 
     pub fn sanitize_name(name: &str) -> String {
+        Self::sanitize_name_max(name, 63)
+    }
+
+    /// Sanitize an object/rule name to safe ASCII characters and cap length at `max_len`.
+    pub fn sanitize_name_max(name: &str, max_len: usize) -> String {
         let mut out = String::with_capacity(name.len());
         for ch in name.chars() {
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
@@ -278,17 +471,135 @@ impl PolicyDocument {
             }
         }
         if out.is_empty() {
-            "unnamed".into()
+            out = "unnamed".into();
         } else if out
             .chars()
             .next()
             .map(|c| c.is_ascii_digit())
             .unwrap_or(false)
         {
-            format!("n_{out}")
-        } else {
-            out
+            out = format!("n_{out}");
         }
+        if max_len > 0 && out.len() > max_len {
+            out.truncate(max_len);
+        }
+        out
+    }
+
+    /// Ensure all object and rule names fit within `max_len` and are unique within their
+    /// namespaces, disambiguating duplicates with `_2`, `_3`, ... and updating references.
+    pub fn normalize_names(&mut self, max_len: usize) -> Vec<(String, String)> {
+        let mut renames = Vec::new();
+        let mut addr_renames: HashMap<String, String> = HashMap::new();
+        let mut svc_renames: HashMap<String, String> = HashMap::new();
+
+        // Address + AddressGroup share a namespace
+        let mut used_addr: HashSet<String> = HashSet::new();
+        for a in &mut self.addresses {
+            let old = a.name.clone();
+            let base = Self::sanitize_name_max(&old, max_len);
+            let unique = alloc_unique(&base, &mut used_addr, max_len);
+            if unique != old {
+                renames.push((old.clone(), unique.clone()));
+                addr_renames.entry(old).or_insert_with(|| unique.clone());
+                a.name = unique;
+            }
+        }
+        for g in &mut self.address_groups {
+            let old = g.name.clone();
+            let base = Self::sanitize_name_max(&old, max_len);
+            let unique = alloc_unique(&base, &mut used_addr, max_len);
+            if unique != old {
+                renames.push((old.clone(), unique.clone()));
+                addr_renames.entry(old).or_insert_with(|| unique.clone());
+                g.name = unique;
+            }
+        }
+
+        // Service + ServiceGroup share a namespace
+        let mut used_svc: HashSet<String> = HashSet::new();
+        for s in &mut self.services {
+            let old = s.name.clone();
+            let base = Self::sanitize_name_max(&old, max_len);
+            let unique = alloc_unique(&base, &mut used_svc, max_len);
+            if unique != old {
+                renames.push((old.clone(), unique.clone()));
+                svc_renames.entry(old).or_insert_with(|| unique.clone());
+                s.name = unique;
+            }
+        }
+        for g in &mut self.service_groups {
+            let old = g.name.clone();
+            let base = Self::sanitize_name_max(&old, max_len);
+            let unique = alloc_unique(&base, &mut used_svc, max_len);
+            if unique != old {
+                renames.push((old.clone(), unique.clone()));
+                svc_renames.entry(old).or_insert_with(|| unique.clone());
+                g.name = unique;
+            }
+        }
+
+        // Security rules
+        let mut used_rules: HashSet<String> = HashSet::new();
+        for r in &mut self.security_rules {
+            let old = r.name.clone();
+            let base = Self::sanitize_name_max(&old, max_len);
+            let unique = alloc_unique(&base, &mut used_rules, max_len);
+            if unique != old {
+                renames.push((old, unique.clone()));
+                r.name = unique;
+            }
+        }
+
+        // NAT rules
+        let mut used_nat: HashSet<String> = HashSet::new();
+        for n in &mut self.nat_rules {
+            let old = n.name.clone();
+            let base = Self::sanitize_name_max(&old, max_len);
+            let unique = alloc_unique(&base, &mut used_nat, max_len);
+            if unique != old {
+                renames.push((old, unique.clone()));
+                n.name = unique;
+            }
+        }
+
+        if !addr_renames.is_empty() {
+            for g in &mut self.address_groups {
+                rewrite_refs(&mut g.members, &addr_renames);
+            }
+            for r in &mut self.security_rules {
+                rewrite_refs(&mut r.source, &addr_renames);
+                rewrite_refs(&mut r.destination, &addr_renames);
+            }
+            for n in &mut self.nat_rules {
+                rewrite_refs(&mut n.source, &addr_renames);
+                rewrite_refs(&mut n.destination, &addr_renames);
+                if let Some(ref mut ts) = n.translated_source {
+                    if let Some(mapped) = addr_renames.get(ts) {
+                        *ts = mapped.clone();
+                    }
+                }
+                if let Some(ref mut td) = n.translated_destination {
+                    if let Some(mapped) = addr_renames.get(td) {
+                        *td = mapped.clone();
+                    }
+                }
+            }
+        }
+
+        if !svc_renames.is_empty() {
+            for g in &mut self.service_groups {
+                rewrite_refs(&mut g.members, &svc_renames);
+            }
+            for r in &mut self.security_rules {
+                rewrite_refs(&mut r.service, &svc_renames);
+            }
+            for n in &mut self.nat_rules {
+                rewrite_refs(&mut n.service, &svc_renames);
+            }
+        }
+
+        renames
     }
 
     pub fn merge(&mut self, other: PolicyDocument) {
@@ -301,6 +612,10 @@ impl PolicyDocument {
         self.ike_gateways.extend(other.ike_gateways);
         self.ipsec_tunnels.extend(other.ipsec_tunnels);
         self.profile_groups.extend(other.profile_groups);
+        self.interfaces.extend(other.interfaces);
+        self.zones.extend(other.zones);
+        self.static_routes.extend(other.static_routes);
+        self.schedules.extend(other.schedules);
         self.warnings.extend(other.warnings);
         if self.source_name.is_none() {
             self.source_name = other.source_name;
@@ -322,7 +637,38 @@ impl PolicyDocument {
             ike_gateways: self.ike_gateways.len(),
             ipsec_tunnels: self.ipsec_tunnels.len(),
             profile_groups: self.profile_groups.len(),
+            interfaces: self.interfaces.len(),
+            zones: self.zones.len(),
+            static_routes: self.static_routes.len(),
+            schedules: self.schedules.len(),
             warnings: self.warnings.len(),
+        }
+    }
+}
+
+fn alloc_unique(base: &str, used: &mut HashSet<String>, max_len: usize) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let suffix = format!("_{n}");
+        let mut candidate = base.to_string();
+        if max_len > suffix.len() && candidate.len() + suffix.len() > max_len {
+            candidate.truncate(max_len - suffix.len());
+        }
+        candidate.push_str(&suffix);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn rewrite_refs(list: &mut [String], map: &HashMap<String, String>) {
+    for item in list.iter_mut() {
+        if let Some(mapped) = map.get(item) {
+            *item = mapped.clone();
         }
     }
 }
@@ -339,6 +685,14 @@ pub struct DocumentSummary {
     pub ike_gateways: usize,
     pub ipsec_tunnels: usize,
     pub profile_groups: usize,
+    #[serde(default)]
+    pub interfaces: usize,
+    #[serde(default)]
+    pub zones: usize,
+    #[serde(default)]
+    pub static_routes: usize,
+    #[serde(default)]
+    pub schedules: usize,
     pub warnings: usize,
 }
 
@@ -374,5 +728,35 @@ impl ValidationReport {
 
     pub fn ok(&self) -> bool {
         self.error_count() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_enforces_63_chars_and_normalizes_collisions() {
+        let long = "a".repeat(80);
+        assert_eq!(PolicyDocument::sanitize_name(&long).len(), 63);
+
+        let mut doc = PolicyDocument::new(Vendor::Fortinet);
+        doc.addresses.push(AddressObject {
+            name: "dup_addr".into(),
+            ..Default::default()
+        });
+        doc.addresses.push(AddressObject {
+            name: "dup_addr".into(),
+            ..Default::default()
+        });
+        doc.addresses.push(AddressObject {
+            name: long.clone(),
+            ..Default::default()
+        });
+        let renames = doc.normalize_names(63);
+        assert!(!renames.is_empty());
+        assert_eq!(doc.addresses[0].name, "dup_addr");
+        assert_eq!(doc.addresses[1].name, "dup_addr_2");
+        assert_eq!(doc.addresses[2].name.len(), 63);
     }
 }

@@ -16,6 +16,21 @@ pub enum ProjectError {
     Json(#[from] serde_json::Error),
     #[error("project not found: {0}")]
     NotFound(String),
+    #[error("invalid project id: {0}")]
+    InvalidId(String),
+}
+
+/// Validate that a project ID contains only safe path characters (`[A-Za-z0-9_-]`).
+pub fn validate_project_id(id: &str) -> Result<(), ProjectError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ProjectError::InvalidId(id.into()));
+    }
+    Ok(())
 }
 
 /// One imported vendor config that contributed to the project document.
@@ -104,6 +119,7 @@ pub fn save_project(
     ensure_dir(dir)?;
     let now = Utc::now();
     let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    validate_project_id(&id)?;
     let (created_at, sources) = if let Ok(existing) = load_project(dir, &id) {
         (existing.created_at, existing.sources)
     } else {
@@ -123,6 +139,7 @@ pub fn save_project(
 }
 
 pub fn write_project(dir: &Path, project: &StoredProject) -> Result<(), ProjectError> {
+    validate_project_id(&project.id)?;
     ensure_dir(dir)?;
     let path = dir.join(format!("{}.json", project.id));
     fs::write(&path, serde_json::to_string_pretty(project)?)?;
@@ -130,12 +147,14 @@ pub fn write_project(dir: &Path, project: &StoredProject) -> Result<(), ProjectE
 }
 
 pub fn update_project(dir: &Path, mut project: StoredProject) -> Result<StoredProject, ProjectError> {
+    validate_project_id(&project.id)?;
     project.updated_at = Utc::now();
     write_project(dir, &project)?;
     Ok(project)
 }
 
 pub fn load_project(dir: &Path, id: &str) -> Result<StoredProject, ProjectError> {
+    validate_project_id(id)?;
     let path = dir.join(format!("{id}.json"));
     if !path.exists() {
         return Err(ProjectError::NotFound(id.into()));
@@ -145,6 +164,7 @@ pub fn load_project(dir: &Path, id: &str) -> Result<StoredProject, ProjectError>
 }
 
 pub fn delete_project(dir: &Path, id: &str) -> Result<(), ProjectError> {
+    validate_project_id(id)?;
     let path = dir.join(format!("{id}.json"));
     if !path.exists() {
         return Err(ProjectError::NotFound(id.into()));
@@ -199,14 +219,25 @@ pub fn import_into_project(
         imported_at: Utc::now(),
         summary: Some(summary),
     };
-    // Prefer project vendor once set; otherwise take first import vendor.
     if project.document.vendor == crate::Vendor::Unknown {
         project.document.vendor = incoming.vendor;
     }
-    // Avoid carrying duplicate source_name into merged doc noise
     incoming.source_name = Some(source.filename.clone());
     project.document.merge(incoming);
     project.sources.push(source.clone());
     project.updated_at = Utc::now();
     source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_ids() {
+        assert!(validate_project_id("../etc/passwd").is_err());
+        assert!(validate_project_id("foo/bar").is_err());
+        assert!(validate_project_id("").is_err());
+        assert!(validate_project_id("abc-123_XYZ").is_ok());
+    }
 }

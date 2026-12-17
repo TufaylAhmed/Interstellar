@@ -1,9 +1,12 @@
 (() => {
+  const PAGE_SIZE = 100;
   const state = {
     projects: [],
     currentId: null,
     project: null,
     dirty: false,
+    filters: { addr: "", svc: "", rule: "", nat: "" },
+    pages: { addr: 0, svc: 0, rule: 0, nat: 0 },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -32,6 +35,25 @@
     $("btn-save").textContent = v ? "Save edits *" : "Save edits";
   }
 
+  function renderPager(elId, total, key, renderFn) {
+    const el = $(elId);
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    if (state.pages[key] >= totalPages) state.pages[key] = totalPages - 1;
+    if (state.pages[key] < 0) state.pages[key] = 0;
+    const p = state.pages[key];
+    el.innerHTML = `
+      <button type="button" data-p="prev" ${p <= 0 ? "disabled" : ""}>Prev</button>
+      <span class="meta">${total} items · page ${p + 1}/${totalPages}</span>
+      <button type="button" data-p="next" ${p + 1 >= totalPages ? "disabled" : ""}>Next</button>
+    `;
+    el.querySelector('[data-p="prev"]').addEventListener("click", () => {
+      if (state.pages[key] > 0) { state.pages[key]--; renderFn(); }
+    });
+    el.querySelector('[data-p="next"]').addEventListener("click", () => {
+      if (state.pages[key] + 1 < totalPages) { state.pages[key]++; renderFn(); }
+    });
+  }
+
   async function refreshList() {
     state.projects = await api("/api/workspace/projects");
     const ul = $("project-list");
@@ -57,6 +79,7 @@
     const p = await api(`/api/workspace/projects/${id}`);
     state.currentId = id;
     state.project = p;
+    state.pages = { addr: 0, svc: 0, rule: 0, nat: 0 };
     markDirty(false);
     renderWorkspace();
     await refreshList();
@@ -81,6 +104,9 @@
       ["Services", s.services],
       ["Rules", s.security_rules],
       ["NAT", s.nat_rules],
+      ["Interfaces", s.interfaces || 0],
+      ["Zones", s.zones || 0],
+      ["Routes", s.static_routes || 0],
     ]
       .map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`)
       .join("");
@@ -124,12 +150,18 @@
     if (v.kind === "ip_range") return `${v.from || ""}-${v.to || ""}`;
     if (v.kind === "fqdn") return v.value || "";
     if (v.kind === "ip_wildcard") return `${v.ip || ""}/${v.mask || ""}`;
+    if (v.kind === "country") return v.code || "";
+    if (v.kind === "mac") return v.value || "";
+    if (v.kind === "dynamic") return v.sub_type || "";
     return JSON.stringify(v);
   }
 
   function setAddrValue(a, kind, raw) {
     if (kind === "ip_netmask") a.value = { kind: "ip_netmask", value: raw };
     else if (kind === "fqdn") a.value = { kind: "fqdn", value: raw };
+    else if (kind === "country") a.value = { kind: "country", code: raw };
+    else if (kind === "mac") a.value = { kind: "mac", value: raw };
+    else if (kind === "dynamic") a.value = { kind: "dynamic", sub_type: raw };
     else if (kind === "ip_range") {
       const [from, to] = raw.split("-");
       a.value = { kind: "ip_range", from: (from || "").trim(), to: (to || "").trim() };
@@ -138,24 +170,31 @@
 
   function renderAddresses() {
     const body = $("addresses-body");
-    const rows = state.project.document.addresses || [];
-    body.innerHTML = rows
-      .map((a, i) => {
+    const all = state.project.document.addresses || [];
+    const q = state.filters.addr.toLowerCase();
+    const filtered = all
+      .map((a, i) => ({ a, i }))
+      .filter(({ a }) => !q || (a.name || "").toLowerCase().includes(q) || addrValue(a).toLowerCase().includes(q));
+    renderPager("addr-pager", filtered.length, "addr", renderAddresses);
+    const start = state.pages.addr * PAGE_SIZE;
+    const pageRows = filtered.slice(start, start + PAGE_SIZE);
+
+    body.innerHTML = pageRows
+      .map(({ a, i }) => {
         const kind = (a.value && a.value.kind) || "ip_netmask";
+        const opts = ["ip_netmask", "ip_range", "fqdn", "ip_wildcard", "country", "mac", "dynamic"];
         return `<tr>
           <td><input data-i="${i}" data-f="name" value="${escapeAttr(a.name || "")}" /></td>
           <td>
             <select data-i="${i}" data-f="kind">
-              <option value="ip_netmask" ${kind === "ip_netmask" ? "selected" : ""}>ip-netmask</option>
-              <option value="ip_range" ${kind === "ip_range" ? "selected" : ""}>ip-range</option>
-              <option value="fqdn" ${kind === "fqdn" ? "selected" : ""}>fqdn</option>
+              ${opts.map((k) => `<option value="${k}" ${kind === k ? "selected" : ""}>${k}</option>`).join("")}
             </select>
           </td>
           <td><input data-i="${i}" data-f="value" value="${escapeAttr(addrValue(a))}" /></td>
           <td><button class="icon-btn" data-del-addr="${i}">✕</button></td>
         </tr>`;
       })
-      .join("") || '<tr><td colspan="4" style="color:var(--muted)">No addresses</td></tr>';
+      .join("") || '<tr><td colspan="4" style="color:var(--muted)">No matching addresses</td></tr>';
 
     body.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("change", () => {
@@ -181,8 +220,10 @@
 
   function svcValue(s) {
     const v = s.value || {};
-    if (v.kind === "tcp" || v.kind === "udp" || v.kind === "tcp_udp") return v.port || "";
+    if (v.kind === "tcp" || v.kind === "udp") return v.port || "";
+    if (v.kind === "tcp_udp") return v.udp_port ? `${v.port} / udp:${v.udp_port}` : (v.port || "");
     if (v.kind === "protocol") return String(v.protocol ?? "");
+    if (v.kind === "icmp") return "icmp";
     if (v.kind === "any") return "any";
     return "";
   }
@@ -191,30 +232,37 @@
     if (kind === "tcp") s.value = { kind: "tcp", port: raw };
     else if (kind === "udp") s.value = { kind: "udp", port: raw };
     else if (kind === "tcp_udp") s.value = { kind: "tcp_udp", port: raw };
+    else if (kind === "icmp") s.value = { kind: "icmp" };
     else s.value = { kind: "any" };
   }
 
   function renderServices() {
     const body = $("services-body");
-    const rows = state.project.document.services || [];
-    body.innerHTML = rows
-      .map((s, i) => {
+    const all = state.project.document.services || [];
+    const q = state.filters.svc.toLowerCase();
+    const filtered = all
+      .map((s, i) => ({ s, i }))
+      .filter(({ s }) => !q || (s.name || "").toLowerCase().includes(q) || svcValue(s).toLowerCase().includes(q));
+    renderPager("svc-pager", filtered.length, "svc", renderServices);
+    const start = state.pages.svc * PAGE_SIZE;
+    const pageRows = filtered.slice(start, start + PAGE_SIZE);
+
+    body.innerHTML = pageRows
+      .map(({ s, i }) => {
         const kind = (s.value && s.value.kind) || "tcp";
+        const opts = ["tcp", "udp", "tcp_udp", "icmp", "any"];
         return `<tr>
           <td><input data-i="${i}" data-f="name" value="${escapeAttr(s.name || "")}" /></td>
           <td>
             <select data-i="${i}" data-f="kind">
-              <option value="tcp" ${kind === "tcp" ? "selected" : ""}>tcp</option>
-              <option value="udp" ${kind === "udp" ? "selected" : ""}>udp</option>
-              <option value="tcp_udp" ${kind === "tcp_udp" ? "selected" : ""}>tcp-udp</option>
-              <option value="any" ${kind === "any" ? "selected" : ""}>any</option>
+              ${opts.map((k) => `<option value="${k}" ${kind === k ? "selected" : ""}>${k}</option>`).join("")}
             </select>
           </td>
           <td><input data-i="${i}" data-f="value" value="${escapeAttr(svcValue(s))}" /></td>
           <td><button class="icon-btn" data-del-svc="${i}">✕</button></td>
         </tr>`;
       })
-      .join("") || '<tr><td colspan="4" style="color:var(--muted)">No services</td></tr>';
+      .join("") || '<tr><td colspan="4" style="color:var(--muted)">No matching services</td></tr>';
 
     body.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("change", () => {
@@ -250,9 +298,21 @@
 
   function renderRules() {
     const body = $("rules-body");
-    const rows = state.project.document.security_rules || [];
-    body.innerHTML = rows
-      .map((r, i) => `<tr>
+    const all = state.project.document.security_rules || [];
+    const q = state.filters.rule.toLowerCase();
+    const filtered = all
+      .map((r, i) => ({ r, i }))
+      .filter(({ r }) => {
+        if (!q) return true;
+        return [r.name, listField(r.from_zones), listField(r.to_zones), listField(r.source), listField(r.destination), listField(r.service)]
+          .some((f) => (f || "").toLowerCase().includes(q));
+      });
+    renderPager("rule-pager", filtered.length, "rule", renderRules);
+    const start = state.pages.rule * PAGE_SIZE;
+    const pageRows = filtered.slice(start, start + PAGE_SIZE);
+
+    body.innerHTML = pageRows
+      .map(({ r, i }) => `<tr>
         <td><input data-i="${i}" data-f="name" value="${escapeAttr(r.name || "")}" /></td>
         <td><input data-i="${i}" data-f="from_zones" value="${escapeAttr(listField(r.from_zones))}" /></td>
         <td><input data-i="${i}" data-f="to_zones" value="${escapeAttr(listField(r.to_zones))}" /></td>
@@ -269,7 +329,7 @@
         <td><input data-i="${i}" data-f="disabled" type="checkbox" ${r.disabled ? "checked" : ""} /></td>
         <td><button class="icon-btn" data-del-rule="${i}">✕</button></td>
       </tr>`)
-      .join("") || '<tr><td colspan="9" style="color:var(--muted)">No rules</td></tr>';
+      .join("") || '<tr><td colspan="9" style="color:var(--muted)">No matching rules</td></tr>';
 
     body.querySelectorAll("input, select").forEach((el) => {
       el.addEventListener("change", () => {
@@ -294,8 +354,14 @@
 
   function renderNat() {
     const body = $("nat-body");
-    const rows = state.project.document.nat_rules || [];
-    body.innerHTML = rows
+    const all = state.project.document.nat_rules || [];
+    const q = state.filters.nat.toLowerCase();
+    const filtered = all.filter((n) => !q || (n.name || "").toLowerCase().includes(q) || listField(n.destination).toLowerCase().includes(q));
+    renderPager("nat-pager", filtered.length, "nat", renderNat);
+    const start = state.pages.nat * PAGE_SIZE;
+    const pageRows = filtered.slice(start, start + PAGE_SIZE);
+
+    body.innerHTML = pageRows
       .map((n) => `<tr>
         <td>${escapeHtml(n.name)}</td>
         <td>${escapeHtml(n.nat_type)}</td>
@@ -303,7 +369,7 @@
         <td>${escapeHtml(listField(n.to_zones))}</td>
         <td>${escapeHtml(listField(n.source))}</td>
         <td>${escapeHtml(listField(n.destination))}</td>
-        <td>${escapeHtml(n.translated_source || n.translated_destination || "—")}</td>
+        <td>${escapeHtml(n.translated_source || n.translated_destination || n.source_translation_interface || "—")}</td>
       </tr>`)
       .join("") || '<tr><td colspan="7" style="color:var(--muted)">No NAT rules</td></tr>';
   }
@@ -317,23 +383,21 @@
 
   function switchTab(name) {
     document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    ["sources","addresses","services","rules","nat","export"].forEach((t) => {
-      $(`tab-${t}`).classList.toggle("hidden", t !== name);
-    });
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${name}`));
   }
 
   function escapeHtml(s) {
-    return String(s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
   function escapeAttr(s) {
     return escapeHtml(s).replace(/'/g, "&#39;");
   }
 
-  // Events
+  $("addr-search").addEventListener("input", (e) => { state.filters.addr = e.target.value; state.pages.addr = 0; renderAddresses(); });
+  $("svc-search").addEventListener("input", (e) => { state.filters.svc = e.target.value; state.pages.svc = 0; renderServices(); });
+  $("rule-search").addEventListener("input", (e) => { state.filters.rule = e.target.value; state.pages.rule = 0; renderRules(); });
+  $("nat-search").addEventListener("input", (e) => { state.filters.nat = e.target.value; state.pages.nat = 0; renderNat(); });
+
   $("btn-create").addEventListener("click", async () => {
     const name = $("new-project-name").value.trim();
     if (!name) return toast("Enter a project name", true);

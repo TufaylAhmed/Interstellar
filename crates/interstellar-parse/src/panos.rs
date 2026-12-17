@@ -1,25 +1,34 @@
-//! PAN-OS `running-config.xml` / candidate config reader → IR.
+//! PAN-OS `running-config.xml` / Panorama XML AND `set`-command reader -> IR.
 
+use crate::util::{tokenize, unquote};
 use anyhow::{Context, Result};
+use interstellar_ir::net::normalize_cidr;
 use interstellar_ir::{
     AddressGroup, AddressObject, AddressValue, IkeGateway, IpsecTunnel, NatRule, NatType,
-    PolicyDocument, RuleAction, SecurityProfileGroup, SecurityRule, ServiceGroup, ServiceObject,
-    ServiceValue, Vendor,
+    PolicyDocument, RuleAction, SecurityProfileGroup, SecurityRule, SecurityZone, ServiceGroup,
+    ServiceObject, ServiceValue, Vendor,
 };
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use std::collections::BTreeMap;
 
 pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
+    if text.trim_start().starts_with('<') {
+        parse_panos_xml(text)
+    } else {
+        parse_panos_set(text)
+    }
+}
+
+fn parse_panos_xml(text: &str) -> Result<PolicyDocument> {
     let mut doc = PolicyDocument::new(Vendor::Panos);
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
 
     let mut stack: Vec<String> = Vec::new();
+    let mut entry_stack: Vec<String> = Vec::new();
     let mut buf = Vec::new();
 
-    // Current object builders
-    let mut entry_name = String::new();
     let mut text_buf = String::new();
     let mut members: Vec<String> = Vec::new();
     let mut in_member = false;
@@ -30,11 +39,13 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
     let mut addr_fqdn: Option<String> = None;
     let mut addr_from: Option<String> = None;
     let mut addr_to: Option<String> = None;
+    let mut addr_wild: Option<String> = None;
     let mut addr_desc: Option<String> = None;
 
     // Service staging
     let mut svc_proto: Option<String> = None;
     let mut svc_port: Option<String> = None;
+    let mut svc_sport: Option<String> = None;
     let mut svc_desc: Option<String> = None;
 
     // Rule staging
@@ -44,10 +55,16 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
     let mut rule_dst: Vec<String> = Vec::new();
     let mut rule_app: Vec<String> = Vec::new();
     let mut rule_svc: Vec<String> = Vec::new();
+    let mut rule_users: Vec<String> = Vec::new();
     let mut rule_action: Option<String> = None;
     let mut rule_disabled = false;
+    let mut rule_log_start = false;
+    let mut rule_log_end = true;
+    let mut rule_neg_src = false;
+    let mut rule_neg_dst = false;
     let mut rule_desc: Option<String> = None;
     let mut rule_profile_group: Option<String> = None;
+    let mut rule_profiles: BTreeMap<String, String> = BTreeMap::new();
 
     // NAT staging
     let mut nat_from: Vec<String> = Vec::new();
@@ -56,10 +73,14 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
     let mut nat_dst: Vec<String> = Vec::new();
     let mut nat_svc: Vec<String> = Vec::new();
     let mut nat_tsrc: Option<String> = None;
+    let mut nat_tsrc_if: Option<String> = None;
     let mut nat_tdst: Option<String> = None;
+    let mut nat_tport: Option<String> = None;
     let mut nat_disabled = false;
+    let mut nat_desc: Option<String> = None;
 
-    // VPN / profiles
+    // Zone / VPN / profiles
+    let mut zone_ifs: Vec<String> = Vec::new();
     let mut ike_peer: Option<String> = None;
     let mut ipsec_gw: Option<String> = None;
     let mut pgrp: BTreeMap<String, String> = BTreeMap::new();
@@ -71,17 +92,14 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                 let attrs: BTreeMap<String, String> = e
                     .attributes()
                     .flatten()
-                    .filter_map(|a| {
+                    .map(|a| {
                         let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
                         let v = String::from_utf8_lossy(&a.value).into_owned();
-                        Some((k, v))
+                        (k, v)
                     })
                     .collect();
                 if name == "entry" {
-                    if let Some(n) = attrs.get("name") {
-                        entry_name = n.clone();
-                    }
-                    // reset staging depending on parent
+                    entry_stack.push(attrs.get("name").cloned().unwrap_or_default());
                     let parent = stack.last().map(|s| s.as_str()).unwrap_or("");
                     match parent {
                         "address" => {
@@ -89,38 +107,55 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                             addr_fqdn = None;
                             addr_from = None;
                             addr_to = None;
+                            addr_wild = None;
                             addr_desc = None;
                         }
                         "service" => {
                             svc_proto = None;
                             svc_port = None;
+                            svc_sport = None;
                             svc_desc = None;
                         }
                         "address-group" | "service-group" => {
                             members.clear();
                         }
+                        "zone" => {
+                            zone_ifs.clear();
+                        }
                         "rules" => {
-                            // distinguish security vs nat by deeper stack
-                            if stack.iter().any(|s| s == "nat") {
+                            let gp = stack
+                                .get(stack.len().saturating_sub(2))
+                                .map(|s| s.as_str())
+                                .unwrap_or("");
+                            if gp == "nat" {
                                 nat_from.clear();
                                 nat_to.clear();
                                 nat_src.clear();
                                 nat_dst.clear();
                                 nat_svc.clear();
                                 nat_tsrc = None;
+                                nat_tsrc_if = None;
                                 nat_tdst = None;
+                                nat_tport = None;
                                 nat_disabled = false;
-                            } else {
+                                nat_desc = None;
+                            } else if gp == "security" || gp == "default-security-rules" {
                                 rule_from.clear();
                                 rule_to.clear();
                                 rule_src.clear();
                                 rule_dst.clear();
                                 rule_app.clear();
                                 rule_svc.clear();
+                                rule_users.clear();
                                 rule_action = None;
                                 rule_disabled = false;
+                                rule_log_start = false;
+                                rule_log_end = true;
+                                rule_neg_src = false;
+                                rule_neg_dst = false;
                                 rule_desc = None;
                                 rule_profile_group = None;
+                                rule_profiles.clear();
                             }
                         }
                         "gateway" | "ike-gateway" => {
@@ -147,11 +182,19 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                     "ip-netmask"
                         | "fqdn"
                         | "ip-range"
+                        | "ip-wildcard"
                         | "description"
                         | "port"
+                        | "source-port"
                         | "action"
                         | "disabled"
+                        | "log-start"
+                        | "log-end"
+                        | "negate-source"
+                        | "negate-destination"
                         | "translated-address"
+                        | "translated-port"
+                        | "interface"
                         | "ip"
                         | "gateway"
                         | "virus"
@@ -160,6 +203,7 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                         | "url-filtering"
                         | "file-blocking"
                         | "wildfire-analysis"
+                        | "hostname"
                 ) {
                     text_buf.clear();
                     in_list_tag = Some(name.clone());
@@ -176,51 +220,50 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                 if name == "member" && in_member {
                     let m = text_buf.trim().to_string();
                     if !m.is_empty() {
-                        // attach to the nearest list context
-                        let path = stack.join("/");
-                        if path.contains("/from/") || path.ends_with("/from") {
-                            // handled below via parent peek — use recent open lists
-                        }
-                        // Determine list by looking at parent before member was pushed
-                        // stack currently ends with "member"
                         let parent = stack.get(stack.len().saturating_sub(2)).map(|s| s.as_str());
+                        let in_nat = is_rule_kind(&stack, &["nat"]);
+                        let in_sec = is_rule_kind(&stack, &["security", "default-security-rules"]);
                         match parent {
                             Some("from") => {
-                                if stack.iter().any(|s| s == "nat") {
+                                if in_nat {
                                     nat_from.push(m);
                                 } else {
                                     rule_from.push(m);
                                 }
                             }
                             Some("to") => {
-                                if stack.iter().any(|s| s == "nat") {
+                                if in_nat {
                                     nat_to.push(m);
                                 } else {
                                     rule_to.push(m);
                                 }
                             }
                             Some("source") => {
-                                if stack.iter().any(|s| s == "nat") {
+                                if in_nat {
                                     nat_src.push(m);
                                 } else {
                                     rule_src.push(m);
                                 }
                             }
                             Some("destination") => {
-                                if stack.iter().any(|s| s == "nat") {
+                                if in_nat {
                                     nat_dst.push(m);
                                 } else {
                                     rule_dst.push(m);
                                 }
                             }
                             Some("service") => {
-                                if stack.iter().any(|s| s == "nat") {
+                                if in_nat {
                                     nat_svc.push(m);
                                 } else {
                                     rule_svc.push(m);
                                 }
                             }
                             Some("application") => rule_app.push(m),
+                            Some("source-user") => rule_users.push(m),
+                            Some("group") if stack.iter().any(|s| s == "profile-setting") => {
+                                rule_profile_group = Some(PolicyDocument::sanitize_name(&m));
+                            }
                             Some("translated-address") => {
                                 if stack.iter().any(|s| s == "source-translation") {
                                     nat_tsrc = Some(m);
@@ -230,16 +273,25 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                                     members.push(m);
                                 }
                             }
+                            Some("layer3") | Some("layer2") | Some("tap")
+                                if stack.iter().any(|s| s == "zone") =>
+                            {
+                                zone_ifs.push(PolicyDocument::sanitize_name(&m));
+                            }
                             Some("static") | Some("members") | Some("address-group")
                             | Some("service-group") => members.push(m),
                             Some("virus") | Some("spyware") | Some("vulnerability")
                             | Some("url-filtering") | Some("file-blocking")
                             | Some("wildfire-analysis") => {
                                 let key = parent.unwrap_or("").to_string();
-                                pgrp.insert(key, m);
+                                if in_sec {
+                                    rule_profiles.insert(key, m);
+                                } else {
+                                    pgrp.insert(key, m);
+                                }
                             }
                             Some("ike-gateway") => ipsec_gw = Some(m),
-                            _ => members.push(m),
+                            _ => {}
                         }
                     }
                     in_member = false;
@@ -248,209 +300,233 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                 if let Some(tag) = in_list_tag.clone() {
                     if name == tag {
                         let val = text_buf.trim().to_string();
+                        let in_nat = is_rule_kind(&stack, &["nat"]);
+                        let in_rules = in_nat
+                            || is_rule_kind(&stack, &["security", "default-security-rules"]);
                         match tag.as_str() {
+                            "hostname" if doc.source_name.is_none() && !val.is_empty() => {
+                                doc.source_name = Some(val);
+                            }
                             "ip-netmask" => addr_ip = Some(val),
                             "fqdn" => addr_fqdn = Some(val),
+                            "ip-wildcard" => addr_wild = Some(val),
                             "ip-range" => {
                                 if let Some((a, b)) = val.split_once('-') {
-                                    addr_from = Some(a.to_string());
-                                    addr_to = Some(b.to_string());
+                                    addr_from = Some(a.trim().to_string());
+                                    addr_to = Some(b.trim().to_string());
                                 }
                             }
                             "description" => {
                                 if stack.iter().any(|s| s == "service") {
                                     svc_desc = Some(val);
-                                } else if stack.iter().any(|s| s == "rules") {
+                                } else if in_rules && in_nat {
+                                    nat_desc = Some(val);
+                                } else if in_rules {
                                     rule_desc = Some(val);
-                                } else {
+                                } else if stack.iter().any(|s| s == "address") {
                                     addr_desc = Some(val);
                                 }
                             }
                             "protocol" => svc_proto = Some(val),
                             "port" => svc_port = Some(val),
+                            "source-port" => svc_sport = Some(val),
                             "action" => rule_action = Some(val),
                             "disabled" => {
                                 let d = val.eq_ignore_ascii_case("yes");
-                                if stack.iter().any(|s| s == "nat") {
+                                if in_nat {
                                     nat_disabled = d;
                                 } else {
                                     rule_disabled = d;
                                 }
                             }
+                            "log-start" => rule_log_start = val.eq_ignore_ascii_case("yes"),
+                            "log-end" => rule_log_end = val.eq_ignore_ascii_case("yes"),
+                            "negate-source" => rule_neg_src = val.eq_ignore_ascii_case("yes"),
+                            "negate-destination" => rule_neg_dst = val.eq_ignore_ascii_case("yes"),
                             "translated-address" => {
                                 if stack.iter().any(|s| s == "source-translation") {
                                     nat_tsrc = Some(val);
-                                } else {
+                                } else if stack.iter().any(|s| s == "destination-translation") {
                                     nat_tdst = Some(val);
+                                }
+                            }
+                            "translated-port" => {
+                                if stack.iter().any(|s| s == "destination-translation") {
+                                    nat_tport = Some(val);
+                                }
+                            }
+                            "interface" => {
+                                if stack.iter().any(|s| s == "source-translation") {
+                                    nat_tsrc_if = Some(PolicyDocument::sanitize_name(&val));
                                 }
                             }
                             "ip" => ike_peer = Some(val),
                             "gateway" => ipsec_gw = Some(val),
-                            "virus" => {
-                                pgrp.insert("virus".into(), val);
-                            }
-                            "spyware" => {
-                                pgrp.insert("spyware".into(), val);
-                            }
-                            "vulnerability" => {
-                                pgrp.insert("vulnerability".into(), val);
-                            }
-                            "url-filtering" => {
-                                pgrp.insert("url-filtering".into(), val);
-                            }
-                            "file-blocking" => {
-                                pgrp.insert("file-blocking".into(), val);
-                            }
-                            "wildfire-analysis" => {
-                                pgrp.insert("wildfire".into(), val);
-                            }
                             _ => {}
                         }
                         in_list_tag = None;
                     }
                 }
 
-                if name == "entry" && !entry_name.is_empty() {
-                    let in_nat = stack.iter().any(|s| s == "nat");
-                    let in_sec_rules = stack.iter().any(|s| s == "security")
-                        || (stack.iter().any(|s| s == "rules") && !in_nat);
+                if name == "entry" {
+                    let current_entry = entry_stack.pop().unwrap_or_default();
+                    let in_nat = is_rule_kind(&stack, &["nat"]);
                     let parent_idx = stack.len().saturating_sub(2);
                     let parent = stack.get(parent_idx).map(|s| s.as_str()).unwrap_or("");
+                    let grandparent = stack
+                        .get(stack.len().saturating_sub(3))
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
 
-                    if parent == "address" || stack.iter().rev().nth(1) == Some(&"address".into()) {
-                        let value = if let Some(fqdn) = addr_fqdn.take() {
-                            AddressValue::Fqdn { value: fqdn }
-                        } else if let (Some(from), Some(to)) = (addr_from.take(), addr_to.take()) {
-                            AddressValue::IpRange { from, to }
-                        } else {
-                            AddressValue::IpNetmask {
-                                value: addr_ip.take().unwrap_or_else(|| "0.0.0.0/0".into()),
-                            }
-                        };
-                        doc.addresses.push(AddressObject {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            value,
-                            description: addr_desc.take(),
-                            tags: vec![],
-                        });
-                    } else if parent == "address-group"
-                        || stack.iter().rev().any(|s| s == "address-group")
-                            && stack.iter().rev().take(3).any(|s| s == "address-group")
-                    {
-                        // Only commit when closing address-group entry
-                        if stack.iter().filter(|s| s.as_str() == "address-group").count() >= 1
-                            && !stack.iter().any(|s| s == "service-group")
-                            && !in_sec_rules
-                            && !in_nat
-                            && parent == "address-group"
-                        {
+                    if !current_entry.is_empty() {
+                        if parent == "address" {
+                            let value = if let Some(fqdn) = addr_fqdn.take() {
+                                AddressValue::Fqdn { value: fqdn }
+                            } else if let (Some(from), Some(to)) = (addr_from.take(), addr_to.take())
+                            {
+                                AddressValue::IpRange { from, to }
+                            } else if let Some(w) = addr_wild.take() {
+                                let (ip, mask) = w.split_once('/').unwrap_or((&w, "255.255.255.255"));
+                                AddressValue::IpWildcard {
+                                    ip: ip.to_string(),
+                                    mask: mask.to_string(),
+                                }
+                            } else {
+                                AddressValue::IpNetmask {
+                                    value: normalize_cidr(
+                                        &addr_ip.take().unwrap_or_else(|| "0.0.0.0/0".into()),
+                                        None,
+                                    ),
+                                }
+                            };
+                            doc.addresses.push(AddressObject {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                value,
+                                description: addr_desc.take(),
+                                tags: vec![],
+                                associated_interface: None,
+                            });
+                        } else if parent == "address-group" && !in_nat {
                             doc.address_groups.push(AddressGroup {
-                                name: PolicyDocument::sanitize_name(&entry_name),
+                                name: PolicyDocument::sanitize_name(&current_entry),
                                 members: std::mem::take(&mut members),
                                 description: None,
                             });
-                        }
-                    } else if parent == "service" {
-                        let proto = svc_proto.take().unwrap_or_else(|| "tcp".into());
-                        let port = svc_port.take().unwrap_or_else(|| "any".into());
-                        let value = match proto.as_str() {
-                            "udp" => ServiceValue::Udp { port },
-                            "tcp" => ServiceValue::Tcp { port },
-                            _ => ServiceValue::Tcp { port },
-                        };
-                        doc.services.push(ServiceObject {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            value,
-                            description: svc_desc.take(),
-                        });
-                    } else if parent == "service-group" {
-                        doc.service_groups.push(ServiceGroup {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            members: std::mem::take(&mut members),
-                            description: None,
-                        });
-                    } else if parent == "rules" && in_nat {
-                        doc.nat_rules.push(NatRule {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            nat_type: if nat_tdst.is_some() {
-                                NatType::Destination
-                            } else if nat_tsrc.is_some() {
-                                NatType::Source
-                            } else {
-                                NatType::Source
-                            },
-                            from_zones: nonempty(std::mem::take(&mut nat_from)),
-                            to_zones: nonempty(std::mem::take(&mut nat_to)),
-                            source: nonempty(std::mem::take(&mut nat_src)),
-                            destination: nonempty(std::mem::take(&mut nat_dst)),
-                            service: nonempty(std::mem::take(&mut nat_svc)),
-                            translated_source: nat_tsrc.take(),
-                            translated_destination: nat_tdst.take(),
-                            translated_service: None,
-                            disabled: nat_disabled,
-                            description: None,
-                        });
-                    } else if parent == "rules" && !in_nat {
-                        let action = match rule_action
-                            .take()
-                            .unwrap_or_else(|| "allow".into())
-                            .to_ascii_lowercase()
-                            .as_str()
+                        } else if parent == "service" {
+                            let proto = svc_proto.take().unwrap_or_else(|| "tcp".into());
+                            let port = svc_port.take().unwrap_or_else(|| "any".into());
+                            let source_port = svc_sport.take();
+                            let value = match proto.as_str() {
+                                "udp" => ServiceValue::Udp { port, source_port },
+                                _ => ServiceValue::Tcp { port, source_port },
+                            };
+                            doc.services.push(ServiceObject {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                value,
+                                description: svc_desc.take(),
+                            });
+                        } else if parent == "service-group" {
+                            doc.service_groups.push(ServiceGroup {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                members: std::mem::take(&mut members),
+                                description: None,
+                            });
+                        } else if parent == "zone" {
+                            doc.zones.push(SecurityZone {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                interfaces: std::mem::take(&mut zone_ifs),
+                                description: None,
+                            });
+                        } else if parent == "rules" && grandparent == "nat" {
+                            let has_src = nat_tsrc.is_some() || nat_tsrc_if.is_some();
+                            let has_dst = nat_tdst.is_some();
+                            let nat_type = match (has_src, has_dst) {
+                                (true, true) => NatType::Both,
+                                (false, true) => NatType::Destination,
+                                _ => NatType::Source,
+                            };
+                            doc.nat_rules.push(NatRule {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                nat_type,
+                                from_zones: nonempty(std::mem::take(&mut nat_from)),
+                                to_zones: nonempty(std::mem::take(&mut nat_to)),
+                                source: nonempty(std::mem::take(&mut nat_src)),
+                                destination: nonempty(std::mem::take(&mut nat_dst)),
+                                service: nonempty(std::mem::take(&mut nat_svc)),
+                                translated_source: nat_tsrc.take(),
+                                source_translation_interface: nat_tsrc_if.take(),
+                                translated_destination: nat_tdst.take(),
+                                translated_port: nat_tport.take(),
+                                disabled: nat_disabled,
+                                description: nat_desc.take(),
+                                ..Default::default()
+                            });
+                        } else if parent == "rules"
+                            && (grandparent == "security" || grandparent == "default-security-rules")
                         {
-                            "deny" => RuleAction::Deny,
-                            "drop" => RuleAction::Drop,
-                            "reset-client" => RuleAction::ResetClient,
-                            "reset-server" => RuleAction::ResetServer,
-                            "reset-both" => RuleAction::ResetBoth,
-                            _ => RuleAction::Allow,
-                        };
-                        doc.security_rules.push(SecurityRule {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            from_zones: nonempty(std::mem::take(&mut rule_from)),
-                            to_zones: nonempty(std::mem::take(&mut rule_to)),
-                            source: nonempty(std::mem::take(&mut rule_src)),
-                            destination: nonempty(std::mem::take(&mut rule_dst)),
-                            application: nonempty_app(std::mem::take(&mut rule_app)),
-                            service: nonempty(std::mem::take(&mut rule_svc)),
-                            action,
-                            disabled: rule_disabled,
-                            log_start: false,
-                            log_end: true,
-                            description: rule_desc.take(),
-                            tags: vec![],
-                            profile_group: rule_profile_group.take(),
-                            profiles: Default::default(),
-                        });
-                    } else if parent == "gateway" || parent == "ike-gateway" {
-                        doc.ike_gateways.push(IkeGateway {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            peer_ip: ike_peer.take().unwrap_or_else(|| "0.0.0.0".into()),
-                            local_ip: None,
-                            pre_shared_key: None,
-                            ike_version: "ikev2".into(),
-                        });
-                    } else if parent == "tunnel" || parent == "ipsec-tunnel" {
-                        doc.ipsec_tunnels.push(IpsecTunnel {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            ike_gateway: ipsec_gw
+                            let action = match rule_action
                                 .take()
-                                .map(|s| PolicyDocument::sanitize_name(&s))
-                                .unwrap_or_default(),
-                            tunnel_interface: None,
-                            proxy_ids: vec![],
-                        });
-                    } else if parent == "profile-group" {
-                        doc.profile_groups.push(SecurityProfileGroup {
-                            name: PolicyDocument::sanitize_name(&entry_name),
-                            virus: pgrp.remove("virus"),
-                            spyware: pgrp.remove("spyware"),
-                            vulnerability: pgrp.remove("vulnerability"),
-                            url_filtering: pgrp.remove("url-filtering"),
-                            file_blocking: pgrp.remove("file-blocking"),
-                            wildfire: pgrp.remove("wildfire"),
-                        });
+                                .unwrap_or_else(|| "allow".into())
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "deny" => RuleAction::Deny,
+                                "drop" => RuleAction::Drop,
+                                "reset-client" => RuleAction::ResetClient,
+                                "reset-server" => RuleAction::ResetServer,
+                                "reset-both" => RuleAction::ResetBoth,
+                                _ => RuleAction::Allow,
+                            };
+                            doc.security_rules.push(SecurityRule {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                from_zones: nonempty(std::mem::take(&mut rule_from)),
+                                to_zones: nonempty(std::mem::take(&mut rule_to)),
+                                source: nonempty(std::mem::take(&mut rule_src)),
+                                destination: nonempty(std::mem::take(&mut rule_dst)),
+                                application: nonempty(std::mem::take(&mut rule_app)),
+                                service: nonempty(std::mem::take(&mut rule_svc)),
+                                action,
+                                disabled: rule_disabled,
+                                log_start: rule_log_start,
+                                log_end: rule_log_end,
+                                description: rule_desc.take(),
+                                profile_group: rule_profile_group.take(),
+                                profiles: std::mem::take(&mut rule_profiles),
+                                source_negate: rule_neg_src,
+                                destination_negate: rule_neg_dst,
+                                source_users: std::mem::take(&mut rule_users),
+                                ..Default::default()
+                            });
+                        } else if parent == "gateway" || parent == "ike-gateway" {
+                            doc.ike_gateways.push(IkeGateway {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                peer_ip: ike_peer.take().unwrap_or_else(|| "0.0.0.0".into()),
+                                local_ip: None,
+                                pre_shared_key: None,
+                                ike_version: "ikev2".into(),
+                            });
+                        } else if parent == "tunnel" || parent == "ipsec-tunnel" {
+                            doc.ipsec_tunnels.push(IpsecTunnel {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                ike_gateway: ipsec_gw
+                                    .take()
+                                    .map(|s| PolicyDocument::sanitize_name(&s))
+                                    .unwrap_or_default(),
+                                tunnel_interface: None,
+                                proxy_ids: vec![],
+                            });
+                        } else if parent == "profile-group" {
+                            doc.profile_groups.push(SecurityProfileGroup {
+                                name: PolicyDocument::sanitize_name(&current_entry),
+                                virus: pgrp.remove("virus"),
+                                spyware: pgrp.remove("spyware"),
+                                vulnerability: pgrp.remove("vulnerability"),
+                                url_filtering: pgrp.remove("url-filtering"),
+                                file_blocking: pgrp.remove("file-blocking"),
+                                wildfire: pgrp.remove("wildfire-analysis"),
+                            });
+                        }
                     }
-                    entry_name.clear();
                 }
 
                 if stack.last().map(|s| s.as_str()) == Some(name.as_str()) {
@@ -469,9 +545,17 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
                 }
             }
             Ok(Event::Empty(e)) => {
+                // Handle self-closing `<entry name="..."/>` (e.g. `<ike-gateway><entry name="gw"/></ike-gateway>`)
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if name == "member" {
-                    // unlikely
+                if name == "entry" {
+                    let parent = stack.last().map(|s| s.as_str()).unwrap_or("");
+                    if parent == "ike-gateway" {
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"name" {
+                                ipsec_gw = Some(String::from_utf8_lossy(&a.value).into_owned());
+                            }
+                        }
+                    }
                 }
             }
             Ok(Event::Eof) => break,
@@ -481,18 +565,241 @@ pub fn parse_panos(text: &str) -> Result<PolicyDocument> {
         buf.clear();
     }
 
+    doc.normalize_names(63);
     Ok(doc)
 }
 
-fn nonempty(v: Vec<String>) -> Vec<String> {
-    if v.is_empty() {
-        vec!["any".into()]
+fn is_rule_kind(stack: &[String], kinds: &[&str]) -> bool {
+    stack
+        .iter()
+        .rposition(|s| s == "rules")
+        .and_then(|pos| pos.checked_sub(1).and_then(|p| stack.get(p)))
+        .is_some_and(|gp| kinds.contains(&gp.as_str()))
+}
+
+/// Parse PAN-OS / Panorama `set`-format configuration lines.
+fn parse_panos_set(text: &str) -> Result<PolicyDocument> {
+    let mut doc = PolicyDocument::new(Vendor::Panos);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let toks = tokenize(line);
+        if toks.len() < 4 || toks[0] != "set" {
+            continue;
+        }
+
+        // Normalize prefix: skip `shared`, `vsys <name>`, or `device-group <name>`
+        let mut idx = 1usize;
+        if toks.get(idx).map(|s| s.as_str()) == Some("shared") {
+            idx += 1;
+        } else if matches!(
+            toks.get(idx).map(|s| s.as_str()),
+            Some("vsys") | Some("device-group")
+        ) && idx + 1 < toks.len()
+        {
+            idx += 2;
+        }
+
+        // Also skip `pre-rulebase` / `post-rulebase` / `rulebase`
+        if matches!(
+            toks.get(idx).map(|s| s.as_str()),
+            Some("pre-rulebase") | Some("post-rulebase") | Some("rulebase")
+        ) {
+            idx += 1;
+        }
+
+        let rest = &toks[idx..];
+        if rest.is_empty() {
+            continue;
+        }
+
+        match rest[0].as_str() {
+            "address" if rest.len() >= 4 => {
+                let name = PolicyDocument::sanitize_name(&unquote(&rest[1]));
+                let pos = doc.addresses.iter().position(|a| a.name == name);
+                let addr = if let Some(p) = pos {
+                    &mut doc.addresses[p]
+                } else {
+                    doc.addresses.push(AddressObject {
+                        name,
+                        ..Default::default()
+                    });
+                    doc.addresses.last_mut().unwrap()
+                };
+                match rest[2].as_str() {
+                    "ip-netmask" => {
+                        addr.value = AddressValue::IpNetmask {
+                            value: normalize_cidr(&rest[3], None),
+                        };
+                    }
+                    "fqdn" => {
+                        addr.value = AddressValue::Fqdn {
+                            value: unquote(&rest[3]),
+                        };
+                    }
+                    "ip-range" => {
+                        if let Some((a, b)) = rest[3].split_once('-') {
+                            addr.value = AddressValue::IpRange {
+                                from: a.to_string(),
+                                to: b.to_string(),
+                            };
+                        }
+                    }
+                    "description" => addr.description = Some(rest[3..].join(" ")),
+                    _ => {}
+                }
+            }
+            "address-group" if rest.len() >= 4 && rest[2] == "static" => {
+                let gname = PolicyDocument::sanitize_name(&unquote(&rest[1]));
+                let member = PolicyDocument::sanitize_name(&unquote(&rest[3]));
+                if let Some(g) = doc.address_groups.iter_mut().find(|g| g.name == gname) {
+                    if !g.members.contains(&member) {
+                        g.members.push(member);
+                    }
+                } else {
+                    doc.address_groups.push(AddressGroup {
+                        name: gname,
+                        members: vec![member],
+                        description: None,
+                    });
+                }
+            }
+            "service" if rest.len() >= 6 && rest[2] == "protocol" => {
+                let name = PolicyDocument::sanitize_name(&unquote(&rest[1]));
+                let proto = rest[3].as_str();
+                if rest[4] == "port" {
+                    let port = unquote(&rest[5]);
+                    let val = match proto {
+                        "udp" => ServiceValue::Udp {
+                            port,
+                            source_port: None,
+                        },
+                        _ => ServiceValue::Tcp {
+                            port,
+                            source_port: None,
+                        },
+                    };
+                    if let Some(existing) = doc.services.iter_mut().find(|s| s.name == name) {
+                        existing.value = val;
+                    } else {
+                        doc.services.push(ServiceObject {
+                            name,
+                            value: val,
+                            description: None,
+                        });
+                    }
+                }
+            }
+            "security" if rest.len() >= 5 && rest[1] == "rules" => {
+                let rname = PolicyDocument::sanitize_name(&unquote(&rest[2]));
+                if !doc.security_rules.iter().any(|r| r.name == rname) {
+                    doc.security_rules.push(SecurityRule {
+                        name: rname.clone(),
+                        action: RuleAction::Allow,
+                        ..Default::default()
+                    });
+                }
+                let r = doc
+                    .security_rules
+                    .iter_mut()
+                    .find(|r| r.name == rname)
+                    .unwrap();
+                let vals: Vec<String> = rest[4..]
+                    .iter()
+                    .map(|v| PolicyDocument::sanitize_name(&unquote(v)))
+                    .collect();
+                match rest[3].as_str() {
+                    "from" => set_or_extend(&mut r.from_zones, vals),
+                    "to" => set_or_extend(&mut r.to_zones, vals),
+                    "source" => set_or_extend(&mut r.source, vals),
+                    "destination" => set_or_extend(&mut r.destination, vals),
+                    "application" => set_or_extend(&mut r.application, vals),
+                    "service" => set_or_extend(&mut r.service, vals),
+                    "action" => {
+                        if let Some(a) = rest.get(4) {
+                            r.action = match a.to_ascii_lowercase().as_str() {
+                                "deny" => RuleAction::Deny,
+                                "drop" => RuleAction::Drop,
+                                "reset-client" => RuleAction::ResetClient,
+                                "reset-server" => RuleAction::ResetServer,
+                                "reset-both" => RuleAction::ResetBoth,
+                                _ => RuleAction::Allow,
+                            };
+                        }
+                    }
+                    "disabled" => {
+                        r.disabled = rest.get(4).is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                    }
+                    _ => {}
+                }
+            }
+            "nat" if rest.len() >= 5 && rest[1] == "rules" => {
+                let nname = PolicyDocument::sanitize_name(&unquote(&rest[2]));
+                if !doc.nat_rules.iter().any(|n| n.name == nname) {
+                    doc.nat_rules.push(NatRule {
+                        name: nname.clone(),
+                        ..Default::default()
+                    });
+                }
+                let n = doc.nat_rules.iter_mut().find(|n| n.name == nname).unwrap();
+                let vals: Vec<String> = rest[4..]
+                    .iter()
+                    .map(|v| PolicyDocument::sanitize_name(&unquote(v)))
+                    .collect();
+                match rest[3].as_str() {
+                    "from" => set_or_extend(&mut n.from_zones, vals),
+                    "to" => set_or_extend(&mut n.to_zones, vals),
+                    "source" => set_or_extend(&mut n.source, vals),
+                    "destination" => set_or_extend(&mut n.destination, vals),
+                    "destination-translation" => {
+                        n.nat_type = if n.translated_source.is_some() {
+                            NatType::Both
+                        } else {
+                            NatType::Destination
+                        };
+                        if rest.get(4).map(|s| s.as_str()) == Some("translated-address") {
+                            n.translated_destination =
+                                rest.get(5).map(|v| PolicyDocument::sanitize_name(&unquote(v)));
+                        }
+                    }
+                    "source-translation" => {
+                        if n.translated_destination.is_some() {
+                            n.nat_type = NatType::Both;
+                        }
+                        if let Some(pos) = rest.iter().position(|t| t == "translated-address") {
+                            n.translated_source = rest
+                                .get(pos + 1)
+                                .map(|v| PolicyDocument::sanitize_name(&unquote(v)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    doc.normalize_names(63);
+    Ok(doc)
+}
+
+fn set_or_extend(target: &mut Vec<String>, vals: Vec<String>) {
+    if vals.is_empty() {
+        return;
+    }
+    if *target == ["any".to_string()] {
+        *target = vals;
     } else {
-        v
+        for v in vals {
+            if !target.contains(&v) {
+                target.push(v);
+            }
+        }
     }
 }
 
-fn nonempty_app(v: Vec<String>) -> Vec<String> {
+fn nonempty(v: Vec<String>) -> Vec<String> {
     if v.is_empty() {
         vec!["any".into()]
     } else {
@@ -505,53 +812,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_minimal_panos() {
-        let sample = r#"<?xml version="1.0"?>
-<config version="11.1.0">
-  <shared>
-    <address>
-      <entry name="web">
-        <ip-netmask>10.1.1.10/32</ip-netmask>
-      </entry>
-    </address>
-    <service>
-      <entry name="tcp-8080">
-        <protocol><tcp><port>8080</port></tcp></protocol>
-      </entry>
-    </service>
-    <address-group>
-      <entry name="webs">
-        <static><member>web</member></static>
-      </entry>
-    </address-group>
-  </shared>
+    fn parses_panorama_pre_rulebase_and_set_format() {
+        let xml = r#"<?xml version="1.0"?>
+<config version="11.0.0">
   <devices>
     <entry name="localhost.localdomain">
-      <vsys>
-        <entry name="vsys1">
-          <rulebase>
+      <device-group>
+        <entry name="DG1">
+          <pre-rulebase>
             <security>
               <rules>
                 <entry name="allow-web">
-                  <from><member>any</member></from>
-                  <to><member>any</member></to>
+                  <from><member>trust</member></from>
+                  <to><member>untrust</member></to>
                   <source><member>any</member></source>
-                  <destination><member>web</member></destination>
-                  <application><member>any</member></application>
-                  <service><member>tcp-8080</member></service>
+                  <destination><member>any</member></destination>
+                  <application><member>web-browsing</member></application>
+                  <service><member>application-default</member></service>
                   <action>allow</action>
+                  <profile-setting><group><member>strict-pg</member></group></profile-setting>
                 </entry>
               </rules>
             </security>
-          </rulebase>
+          </pre-rulebase>
         </entry>
-      </vsys>
+      </device-group>
     </entry>
   </devices>
 </config>"#;
-        let doc = parse_panos(sample).unwrap();
-        assert_eq!(doc.addresses.len(), 1);
+        let doc = parse_panos(xml).unwrap();
         assert_eq!(doc.security_rules.len(), 1);
-        assert_eq!(doc.security_rules[0].action, RuleAction::Allow);
+        assert_eq!(doc.security_rules[0].name, "allow-web");
+        assert_eq!(
+            doc.security_rules[0].profile_group.as_deref(),
+            Some("strict-pg")
+        );
+
+        let set_cfg = r#"
+set device-group DG1 address WEB ip-netmask 10.1.1.10/32
+set device-group DG1 pre-rulebase security rules R1 from trust
+set device-group DG1 pre-rulebase security rules R1 to untrust
+set device-group DG1 pre-rulebase security rules R1 action allow
+"#;
+        let doc2 = parse_panos(set_cfg).unwrap();
+        assert_eq!(doc2.addresses.len(), 1);
+        assert_eq!(doc2.security_rules.len(), 1);
     }
 }
